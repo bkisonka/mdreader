@@ -1,0 +1,162 @@
+# md-editor — a dependency-free Markdown editor (Web Component)
+
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
+
+A single-file Markdown editor: tabs, live preview, a built-in linter, autosave to
+`localStorage`, and file open/save. Runs inside Shadow DOM, so its styles never
+conflict with the host page.
+
+**The distribution is two files**: [`markdown-editor.html`](markdown-editor.html) (the editor
+page) and `md-editor.js` (the component). Styles are embedded in the component's
+Shadow DOM — no separate CSS file is needed.
+
+[Русская версия](README.ru.md)
+
+| Desktop | Mobile (⇄ toggles editor/preview) |
+|---|---|
+| ![Desktop](docs/screenshot-desktop.png) | ![Mobile](docs/screenshot-mobile.png) |
+
+## Quick start
+
+Open [`markdown-editor.html`](markdown-editor.html) in a browser — that is the ready-to-use
+editor page. Or embed the component into your own page.
+
+Host your page on GitHub Pages / any static hosting and the demo is live — no build step.
+
+### Script + API
+
+```html
+<div id="editor" style="height: 80vh"></div>
+
+<script src="md-editor.js"></script>
+<script>
+  const ed = MdEditor.mount(document.getElementById('editor'));
+</script>
+```
+
+The host element needs a height (`height` / `min-height`), otherwise the editor collapses.
+
+### Custom element
+
+```html
+<md-editor data-md-text="# Hello!" style="height: 340px"></md-editor>
+<script src="md-editor.js"></script>
+```
+
+### Declarative, without your own JS
+
+```html
+<div data-md-script="md-editor.js" data-md-file="note.md" style="height: 400px"></div>
+<script src="md-editor.js"></script>
+```
+
+After mounting, the host element receives an **`md-ready`** event (`e.detail.editor` is the
+instance):
+
+```js
+el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
+```
+
+### Container attributes
+
+| Attribute | Description |
+|---|---|
+| `data-md-script` | Path to `md-editor.js` — marks "editor goes here" (for a `div`; not needed for `<md-editor>`) |
+| `data-md-text` | Inline text of the initial document |
+| `data-md-file` | URL of a document to load |
+| `data-md-storage="off"` | Disable `localStorage` persistence |
+| `data-md-key` | Custom storage key |
+| `value` | Initial text when `data-md-text` is absent |
+
+## API
+
+### `MdEditor.mount(el, options?)` → instance
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `value` | `string` | `''` | Initial text of the active tab |
+| `file` | `File / Blob / string` | — | Load a file (`File`/`Blob`, e.g. from `<input type=file>`) or a document by URL (string) right away |
+| `storage` | `boolean` | `true` | Persist tabs/state to `localStorage` |
+| `storageKey` | `string` | `'md-editor-tabs-v3'` | `localStorage` key; **set a unique one** when placing several editors on one page |
+
+### Instance methods
+
+| Method | Description |
+|---|---|
+| `getValue()` | Text of the active tab |
+| `setValue(md)` | Replace the text of the active tab (emits `change`) |
+| `on(event, fn)` / `off(event, fn)` | Subscribe / unsubscribe |
+| `toggleView()` | Toggle the read-only preview mode |
+| `destroy()` | Remove the editor and its DOM, clean up listeners |
+
+### Events
+
+| Event | Payload | When |
+|---|---|---|
+| `change` | `string` | Active tab text changed |
+| `save` | `{ name, text }` | User pressed "Save" (override to upload to a server, for example) |
+| `file-load` | `{ name, text }` | A file was loaded ("Open" button or `options.file`) |
+| `view` | `boolean` | Entered/left the view mode |
+
+Example:
+
+```js
+const ed = MdEditor.mount(el, { storageKey: 'my-app-md' });
+
+ed.on('change', (text) => console.log('draft:', text.length));
+ed.on('save', ({ name, text }) => uploadToServer(name, text));
+ed.on('file-load', ({ name }) => trackRecent(name));
+
+// later
+const md = ed.getValue();
+ed.destroy();
+```
+
+## UI features
+
+- **Menu:** Open (`.md/.markdown/.txt`), Save as… (download), Clear tab, View mode.
+- **Tabs:** several documents at once; state survives page reloads (`localStorage`).
+- **Formatting toolbar:** H1/H2, bold, italic, quote, list, code block, link, table — selection-aware.
+- **Linter:** highlights Markdown problems with safe auto-fixes: trailing spaces, odd number
+  of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed code fence,
+  table rows with mismatched column counts (no autofix for the last one).
+- **Live preview:** rendered next to the editor as a card; on narrow screens the toolbar becomes
+  a horizontal strip and the floating ⇄ button toggles editor/preview.
+- **No hotkeys** — everything is reachable through buttons.
+
+## Security
+
+The preview is produced by a built-in Markdown parser and passed through
+`sanitizeHTMLSafe()` — a DOM-whitelist sanitizer (no regex hacks):
+
+- only safe tags are allowed (`p`, `h1–h6`, `a`, `img`, `code`, `pre`, lists, tables, etc.);
+- only harmless attributes survive (`href`, `src`, `alt`, `title`, …);
+- **all inline handlers (`onclick`, `onerror`, …) are stripped**;
+- links and images are protocol-checked: `http(s)`, `mailto:`, `tel:`, `#` and relative URLs
+  are allowed; `javascript:` and friends are neutralized (including control-character tricks
+  like `java\tscript:`);
+- `<script>`, `<iframe>` and similar are removed entirely.
+
+Raw HTML inside Markdown either passes the whitelist or is rendered as escaped text.
+
+## Development
+
+```bash
+npm install
+npm test
+```
+
+Smoke tests run on jsdom: parser, sanitizer, linter, tabs/persistence, events,
+auto-initialization, and the distribution page itself.
+
+## Limitations
+
+- The Markdown parser covers basic CommonMark/GFM (headings, emphasis, code, quotes, lists,
+  tables, links/images) — no extensions like footnotes, task lists, or LaTeX.
+- `localStorage` is unavailable in some private modes; tab autosave silently disables and the
+  editor keeps working.
+
+## License
+
+[MIT](LICENSE) © Vitaliy Bondar

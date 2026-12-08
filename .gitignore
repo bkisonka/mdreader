@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+*.log
+
+# внутренние рабочие файлы — не для публичной витрины
+instructions/
+.zclone/
