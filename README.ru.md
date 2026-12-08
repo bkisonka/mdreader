@@ -18,8 +18,10 @@
 
 ## Быстрый старт
 
-Откройте [`markdown-editor.html`](markdown-editor.html) в браузере — это готовая страница
-редактора. Либо встроите компонент в свою страницу.
+**Живое демо: [bkisonka.github.io/mdreader](https://bkisonka.github.io/mdreader/)** — хостится на GitHub Pages.
+
+Либо откройте [`markdown-editor.html`](markdown-editor.html) локально в браузере — это готовая
+страница редактора. Либо встроите компонент в свою страницу.
 
 Разместите страницу на GitHub Pages или любом статичном хостинге — демо живое, сборка не нужна.
 

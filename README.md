@@ -19,8 +19,10 @@ Shadow DOM — no separate CSS file is needed.
 
 ## Quick start
 
-Open [`markdown-editor.html`](markdown-editor.html) in a browser — that is the ready-to-use
-editor page. Or embed the component into your own page.
+**Live demo: [bkisonka.github.io/mdreader](https://bkisonka.github.io/mdreader/)** — hosted on GitHub Pages.
+
+Or open [`markdown-editor.html`](markdown-editor.html) locally in a browser — that is the
+ready-to-use editor page. Or embed the component into your own page.
 
 Host your page on GitHub Pages / any static hosting and the demo is live — no build step.
 
