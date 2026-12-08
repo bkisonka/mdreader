@@ -533,6 +533,27 @@ async function main() {
     check('фуз: 300 детерминированных случайных строк без исключений', fuzzOk);
   }
 
+  /* ===== 21. Линтер: заголовки уровня 2+ не флагуются, автофикс сохраняет уровень ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const items = () => el.shadowRoot.querySelectorAll('.md-lint-item').length;
+    // корректные заголовки любого уровня (включая пустой #####) — ни одного замечания
+    ed.setValue('# h1\n## h2\n### h3\n###### h6\n#####');
+    check('линтер: ## / ###### / пустые заголовки не флагуются', items() === 0);
+    check('линтер: ## рендерится как h2', !!el.shadowRoot.querySelector('.md-preview-content h2') &&
+      el.shadowRoot.querySelector('.md-preview-content h2').textContent === 'h2');
+    // ошибка только на решётках без пробела перед текстом
+    ed.setValue('#Заголовок\n##Заголовок второй\n######Мелкий');
+    check('линтер: #Заголовок без пробела флагуется на всех уровнях', items() === 3);
+    el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+    check('автофикс: пробел после всей серии решёток, уровни сохранены',
+      ed.getValue() === '# Заголовок\n## Заголовок второй\n###### Мелкий');
+    check('автофикс: после исправления замечаний нет', items() === 0);
+    check('рендер: уровни соответствуют (h1/h2/h6)', !!el.shadowRoot.querySelector('.md-preview-content h1') &&
+      !!el.shadowRoot.querySelector('.md-preview-content h2') && !!el.shadowRoot.querySelector('.md-preview-content h6'));
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

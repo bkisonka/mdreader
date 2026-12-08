@@ -478,7 +478,10 @@ function lint(text){
     const tw = (l.match(/[ \t]+$/) || [''])[0];
     if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)', fix: true });
     if (((l.match(/`/g) || []).length) % 2 === 1) issues.push({ line: ln, type: 'warn', msg: 'Нечётное число обратных кавычек', fix: true });
-    const hm = l.match(/^(#{1,6})(\S)/);
+    // Ошибка — только решётки, за которыми сразу идёт текст (не пробел и не другая
+    // решётка): исключение '#' в классе не даёт жадной регулярке откатиться до
+    // одной решётки и ложно флаговать ## / ###### с пробелом
+    const hm = l.match(/^ {0,3}#{1,6}[^ \t#]/);
     if (hm) issues.push({ line: ln, type: 'error', msg: 'Нет пробела после #', fix: true });
     const bad = l.match(/\[([^\]]+)\]\(([^)\s]*)\)/g);
     if (bad) bad.forEach(b => {
@@ -898,7 +901,8 @@ class MdEditor {
       if (/^\s*```/.test(l0)) { inFence = !inFence; continue; }
       if (inFence) continue;
       let l = l0, changed = false;
-      if (/^(#{1,6})\S/.test(l)) { l = l.replace(/^(#{1,6})(\S)/, '$1 $2'); changed = true; }
+      // пробел вставляется после всей серии решёток — уровень заголовка сохраняется
+      if (/^ {0,3}#{1,6}[^ \t#]/.test(l)) { l = l.replace(/^ {0,3}(#{1,6})(?=[^ \t#])/, '$1 '); changed = true; }
       if (((l.match(/`/g) || []).length) % 2 === 1) { l += '`'; changed = true; }
       if (/[ \t]+$/.test(l)) {
         // два пробела в конце — жёсткий перенос по CommonMark: нормализуем до ровно двух
