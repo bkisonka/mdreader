@@ -353,6 +353,39 @@ async function main() {
     check('RTL: открытый файл переключает направление', f.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
   }
 
+  /* ===== 15. Регрессия: вырожденный ввод, который зацикливал парсер ===== */
+  {
+    // «# » (решётка с пробелом без текста) и одинокая «|» не потреблялись ни одним
+    // блоком — главный цикл разбора крутился вечно и вешал вкладку (выявлено
+    // пользователем на демо: ввод «#» + пробел вешал страницу).
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const degenerate = ['#', '# ', '##', '## ', '###### ', '#\t', '|', '| ', '| x', '| a | b |', '> | x', '# \n\n'];
+    for (const line of degenerate) {
+      const t0 = Date.now();
+      ed.setValue(line);
+      if (Date.now() - t0 > 1000) {
+        check('вырожденный ввод: ' + JSON.stringify(line), false);
+        break;
+      }
+    }
+    check('вырожденный ввод не зацикливает парсер', true);
+    check('«# » отдаётся как текст', (() => {
+      ed.setValue('# ');
+      const pv = el.shadowRoot.querySelector('.md-preview-content');
+      return pv.textContent.trim() === '#';
+    })());
+    check('таблица после одинокой «|» рендерится', (() => {
+      ed.setValue('| a | b |\n|---|---|\n| c | d |');
+      const pv = el.shadowRoot.querySelector('.md-preview-content');
+      return !!pv.querySelector('table') && pv.querySelectorAll('td').length === 2;
+    })());
+    check('заголовок с текстом по-прежнему работает', (() => {
+      ed.setValue('# Настоящий заголовок');
+      return el.shadowRoot.querySelector('.md-preview-content h1').textContent === 'Настоящий заголовок';
+    })());
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

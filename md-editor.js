@@ -175,7 +175,11 @@ function parseBlocks(lines){
            && !(lines[i].trim().startsWith('|'))) {
       buf.push(lines[i]); i++;
     }
-    if (buf.length) html += '<p>' + buf.map(inlineMd).join('<br>') + '</p>';
+    // Страховка от зацикливания: строка, которую не взял ни один блок
+    // (например, «# » без текста заголовка или одинокий «|» без таблицы),
+    // отдаётся как обычный текст — главный цикл обязан сдвигаться всегда.
+    if (!buf.length) { buf.push(lines[i]); i++; }
+    html += '<p>' + buf.map(inlineMd).join('<br>') + '</p>';
   }
   return html;
 }
