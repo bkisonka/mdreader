@@ -15,13 +15,15 @@
  *   data-md-script — путь к этому скрипту (маркер «здесь редактор», только для div)
  *   data-md-file   — загрузить документ по URL (async)
  *   data-md-text   — inline-текст документа (можно задавать и из JS)
+ *   data-md-dir    — направление текста: "ltr" (по умолчанию) или "rtl"; без атрибута — по первой букве текста
  *   data-md-storage="off" — отключить localStorage-персист
  *   data-md-key="k"       — свой ключ хранилища (по умолчанию md-editor-tabs-v3)
  *   value="..."           — исходный текст (если data-md-text нет)
  *
  * JS API:
- *   const ed = MdEditor.mount(el, { value, file, storage:false, storageKey });
+ *   const ed = MdEditor.mount(el, { value, file, dir:'rtl', storage:false, storageKey });
  *   ed.getValue(); ed.setValue(md);
+ *   ed.toggleDir(); // направление текста документа: слева направо <-> справа налево
  *   ed.on('change'|'save'|'file-load'|'view', fn);
  *   ed.destroy();
  *
@@ -41,6 +43,14 @@ function safeHref(u){
   // Управляющие символы и пробелы вырезаются: иначе обход вида "java\tscript:" / " javascript:"
   const s = String(u).replace(/[\s\u0000-\u001F\u007F]/g, '');
   return /^(https?:\/\/|mailto:|tel:|#|\/|\.\/|\.\.\/)/i.test(s);
+}
+function detectDirection(text){
+  // Направление решает первая «сильная» буква: арабский/иврит/персидский — справа налево,
+  // остальные языки (включая кириллицу и CJK) — слева направо
+  const RTL = /[\u0591-\u07FF\uFB1D-\uFDFF\uFE70-\uFEFC]/u;
+  const m = String(text).match(new RegExp(RTL.source + '|\\p{L}', 'u'));
+  if (!m) return 'ltr';
+  return RTL.test(m[0]) ? 'rtl' : 'ltr';
 }
 function inlineMd(raw){
   const codes = [];
@@ -287,7 +297,7 @@ const STYLE = [
 '.md-preview-content h1, .md-preview-content h2, .md-preview-content h3, .md-preview-content h4 { font-weight:700; line-height:1.3; }',
 '.md-preview-content pre { background:#0f172a; color:#e2e8f0; padding:14px 16px; border-radius:8px; overflow-x:auto; font-size:.9em; }',
 '.md-preview-content pre code { background:none; padding:0; color:inherit; }',
-'.md-preview-content blockquote { border-left:3px solid #cbd5e1; background:var(--md-surface); border-radius:0 8px 8px 0; padding:8px 16px; color:var(--md-muted); margin:0 0 16px; }',
+'.md-preview-content blockquote { border-inline-start:3px solid #cbd5e1; background:var(--md-surface); border-start-start-radius:0; border-end-start-radius:0; border-start-end-radius:8px; border-end-end-radius:8px; padding:8px 16px; color:var(--md-muted); margin:0 0 16px; }',
 '.md-preview-content table { border-collapse:collapse; margin:0 0 16px; }',
 '.md-preview-content th, .md-preview-content td { border:1px solid var(--md-border); padding:6px 13px; }',
 '.md-preview-content th { background:var(--md-surface); color:var(--md-text); font-weight:600; }',
@@ -295,7 +305,7 @@ const STYLE = [
 '.md-preview-content img { max-width:100%; border-radius:6px; }',
 '.md-preview-content a { color:var(--md-accent); }',
 '.md-preview-content hr { border:none; border-top:1px solid var(--md-border); margin:1.6em 0; }',
-'.md-preview-content ul, .md-preview-content ol { padding-left:2em; }',
+'.md-preview-content ul, .md-preview-content ol { padding-inline-start:2em; }',
 '.md-preview-content h1{font-size:2em;margin:1.2em 0 .5em}.md-preview-content h2{font-size:1.5em;margin:1.2em 0 .5em}.md-preview-content h3{font-size:1.25em;margin:1em 0 .4em}.md-preview-content h4{font-size:1em;margin:1em 0 .4em}.md-preview-content h5,.md-preview-content h6{font-size:.95em;color:var(--md-muted)}',
 '.md-preview-content p { margin:.65em 0; }',
 '.md-preview-content code { background:#f1f5f9; padding:.15em .4em; border-radius:5px; font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.9em; }',
@@ -346,7 +356,8 @@ class MdEditor {
     // Состояние вкладок
     const fileOpt = opts.file || null;
     this.tabs = [{ id: uid(), text: opts.value != null ? String(opts.value) : '',
-      fileName: fileOpt ? (typeof fileOpt === 'string' ? fileOpt : (fileOpt.name || null)) : null }];
+      fileName: fileOpt ? (typeof fileOpt === 'string' ? fileOpt : (fileOpt.name || null)) : null,
+      dir: (opts.dir === 'rtl' || opts.dir === 'ltr') ? opts.dir : detectDirection(opts.value || '') }];
     this.activeId = this.tabs[0].id;
     this.viewMode = false;
 
@@ -370,11 +381,12 @@ class MdEditor {
     this.btnSave = mkBtn('\uD83D\uDCBE Сохранить', 'Сохранить как…');
     this.btnClear = mkBtn('\uD83D\uDDD1 Очистить', 'Очистить вкладку');
     this.btnView = mkBtn('\uD83D\uDC41 Просмотр', 'Режим просмотра');
+    this.btnDir = mkBtn('\u21C4 Направление', 'Направление текста: слева направо или справа налево');
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
     this.fileInput.accept = '.md,.markdown,.txt,text/markdown,text/plain';
     this.fileInput.hidden = true;
-    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.fileInput);
+    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.fileInput);
 
     // id для aria-атрибутов (уникальны даже при нескольких редакторах на странице)
     this._uid = 'md' + uid();
@@ -437,6 +449,7 @@ class MdEditor {
     this.btnSave.addEventListener('click', () => this.saveFileAs());
     this.btnClear.addEventListener('click', () => this.clearTab());
     this.btnView.addEventListener('click', () => this.toggleView());
+    this.btnDir.addEventListener('click', () => this.toggleDir());
     this.fab.addEventListener('click', () => this.toggleView());
     this.fabPreview.addEventListener('click', () => {
       const showPreview = this.root.classList.toggle('md-preview-mobile');
@@ -529,6 +542,7 @@ class MdEditor {
     const t = this._activeTab();
     if (!t) return;
     this.editor.value = t.text;
+    this._applyDir();
     this._applyViewMode();
   }
   updatePreview(){
@@ -542,11 +556,11 @@ class MdEditor {
   }
   _renderPreview(text){
     this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text)));
-    // RTL: направление абзаца определяется по его первой букве (dir="auto"),
-    // языки с письмом справа налево выравниваются правильно; кириллица и
-    // латиница дают прежний результат — слева направо
+    // RTL: направление каждого блока — по его тексту (detectDirection), а не dir="auto":
+    // у контейнеров с вложенными элементами (например, цитат) браузерный автодетект
+    // не заглядывает в потомков и ошибочно даёт ltr
     this.preview.querySelectorAll('p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote')
-      .forEach(el => el.setAttribute('dir', 'auto'));
+      .forEach(el => el.setAttribute('dir', detectDirection(el.textContent)));
   }
   _renderLinter(issues){
     const p = this.linterPanel;
@@ -634,7 +648,9 @@ class MdEditor {
       const name = f.name || 'файл.md';
       this._activeTab().text = String(rd.result);
       this._activeTab().fileName = name;
+      this._activeTab().dir = detectDirection(this._activeTab().text);
       this.editor.value = this._activeTab().text;
+      this._applyDir();
       this.updatePreview();
       this._persist();
       this.renderTabs();
@@ -651,7 +667,9 @@ class MdEditor {
       const text = await res.text();
       const t = this._activeTab();
       t.text = text;
+      t.dir = detectDirection(text);
       this.editor.value = text;
+      this._applyDir();
       this.updatePreview();
       this._persist();
       this._status('Документ загружен: ' + url, 'ok');
@@ -722,12 +740,32 @@ class MdEditor {
     if (t) this._renderPreview(t.text);
   }
 
+  /* --- направление текста (RTL/LTR) --- */
+  _applyDir(){
+    const t = this._activeTab();
+    const dir = t && t.dir === 'rtl' ? 'rtl' : 'ltr';
+    this.editor.setAttribute('dir', dir);
+    this.preview.setAttribute('dir', dir);
+    this.btnDir.setAttribute('aria-pressed', dir === 'rtl' ? 'true' : 'false');
+    this.btnDir.title = dir === 'rtl'
+      ? 'Направление текста: справа налево (переключить)'
+      : 'Направление текста: слева направо (переключить)';
+  }
+  toggleDir(){
+    const t = this._activeTab();
+    if (!t) return this;
+    t.dir = t.dir === 'rtl' ? 'ltr' : 'rtl';
+    this._applyDir();
+    this._persist();
+    return this;
+  }
+
   /* --- персист --- */
   _persist(){
     if (!this.storageEnabled) return;
     try {
       localStorage.setItem(this.storageKey, JSON.stringify({
-        tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName })),
+        tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName, dir:t.dir === 'rtl' ? 'rtl' : 'ltr' })),
         activeId: this.activeId, viewMode: this.viewMode
       }));
     } catch(e) {
@@ -747,7 +785,10 @@ class MdEditor {
       if (Array.isArray(d.tabs) && d.tabs.length) {
         const tabs = d.tabs
           .filter(t => t && typeof t.id === 'string')
-          .map(t => ({ id: t.id, text: typeof t.text === 'string' ? t.text : '', fileName: typeof t.fileName === 'string' ? t.fileName : null }));
+          .map(t => ({ id: t.id, text: typeof t.text === 'string' ? t.text : '',
+            fileName: typeof t.fileName === 'string' ? t.fileName : null,
+            // старые сохранения без dir — направление определяется по тексту
+            dir: (t.dir === 'rtl' || t.dir === 'ltr') ? t.dir : detectDirection(typeof t.text === 'string' ? t.text : '') }));
         if (tabs.length) {
           this.tabs = tabs;
           const aid = typeof d.activeId === 'string' ? d.activeId : null;
@@ -790,6 +831,7 @@ function readOpts(el){
   return {
     value: el.getAttribute('data-md-text') || el.getAttribute('value') || '',
     file: el.getAttribute('data-md-file') || null,
+    dir: el.getAttribute('data-md-dir') || undefined,
     storage: el.getAttribute('data-md-storage') === 'off' ? false : true,
     storageKey: el.getAttribute('data-md-key') || undefined,
   };

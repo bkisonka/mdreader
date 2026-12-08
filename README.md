@@ -66,6 +66,7 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 |---|---|
 | `data-md-script` | Path to `md-editor.js` — marks "editor goes here" (for a `div`; not needed for `<md-editor>`) |
 | `data-md-text` | Inline text of the initial document |
+| `data-md-dir` | Text direction: `"ltr"` or `"rtl"` (when absent — detected from the text's first letter) |
 | `data-md-file` | URL of a document to load |
 | `data-md-storage="off"` | Disable `localStorage` persistence |
 | `data-md-key` | Custom storage key |
@@ -81,6 +82,7 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 | `file` | `File / Blob / string` | — | Load a file (`File`/`Blob`, e.g. from `<input type=file>`) or a document by URL (string) right away |
 | `storage` | `boolean` | `true` | Persist tabs/state to `localStorage` |
 | `storageKey` | `string` | `'md-editor-tabs-v3'` | `localStorage` key; **set a unique one** when placing several editors on one page |
+| `dir` | `string` | auto | Document direction: `'ltr'` or `'rtl'`; by default detected from the text's first letter |
 
 ### Instance methods
 
@@ -90,6 +92,7 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 | `setValue(md)` | Replace the text of the active tab (emits `change`) |
 | `on(event, fn)` / `off(event, fn)` | Subscribe / unsubscribe |
 | `toggleView()` | Toggle the read-only preview mode |
+| `toggleDir()` | Toggle the text direction of the active document (left-to-right ↔ right-to-left) |
 | `destroy()` | Remove the editor and its DOM, clean up listeners |
 
 ### Events
@@ -124,9 +127,13 @@ ed.destroy();
   of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed code fence,
   table rows with mismatched column counts (no autofix for the last one).
 - **Live preview:** rendered next to the editor as a card; on narrow screens the toolbar becomes
-  a horizontal strip and the floating ⇄ button toggles editor/preview. Paragraph direction is
-  detected automatically, so right-to-left languages (Arabic, Hebrew, Persian) render aligned
-  properly; Latin and Cyrillic text are unaffected.
+  a horizontal strip and the floating ⇄ button toggles editor/preview.
+- **Text direction (RTL):** the "Direction" button switches the document between left-to-right
+  and right-to-left — the editor pane and the preview follow, tables and lists mirror
+  themselves. The direction of a new document and of an opened file is detected from its first
+  letter; the preview detects it per paragraph. The choice is saved with the document and can
+  be set when embedding via the `dir` option or the `data-md-dir` attribute. Latin and Cyrillic
+  text are unaffected.
 - **No hotkeys** — everything is reachable through buttons.
 
 ## Security

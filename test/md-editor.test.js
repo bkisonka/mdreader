@@ -285,25 +285,76 @@ async function main() {
   {
     const w = makeDom();
     const { el, ed } = mountFresh(w);
-    // dir=auto: направление определяет браузер по первой букве абзаца
-    ed.setValue('Смешанный абзац: مرحبا بالعالم\n\nو فقرة عربية بالكامل');
+    // направление блока определяется по его тексту; цитата — контейнер с вложенным абзацем,
+    // поэтому направление вычисляется в коде, а не браузерным dir="auto"
+    ed.setValue('Смешанный абзац: مرحبا بالعالم\n\nو فقرة عربية بالكامل\n\n> مرحبا — цитата арабская');
     const pv = el.shadowRoot.querySelector('.md-preview-content');
-    check('RTL: dir=auto на обоих абзацах', pv.querySelectorAll('p[dir="auto"]').length === 2);
-    ed.setValue('# Тест\n\n| a | b |\n|---|---|\n| x | y |\n\n- пункт\n\n> цитата');
+    const ps = pv.querySelectorAll('p');
+    check('RTL: смешанный абзац — ltr, арабский — rtl',
+      ps[0].getAttribute('dir') === 'ltr' && ps[1].getAttribute('dir') === 'rtl');
+    check('RTL: цитата-контейнер тоже rtl', pv.querySelector('blockquote').getAttribute('dir') === 'rtl');
+    ed.setValue('# Тест\n\n| a | b |\n|---|---|\n| x | y |\n\n- пункт\n');
     const pv2 = el.shadowRoot.querySelector('.md-preview-content');
-    check('RTL: dir=auto на заголовке, ячейках, пунктах, цитате',
-      !!pv2.querySelector('h1[dir="auto"]') && !!pv2.querySelector('td[dir="auto"]') &&
-      !!pv2.querySelector('th[dir="auto"]') && !!pv2.querySelector('li[dir="auto"]') &&
-      !!pv2.querySelector('blockquote[dir="auto"]'));
-    check('RTL: атрибут переживает перерендер', (() => {
+    check('RTL: направление задано на заголовке, ячейках, пунктах',
+      !!pv2.querySelector('h1[dir="ltr"]') && !!pv2.querySelector('td[dir="ltr"]') &&
+      !!pv2.querySelector('th[dir="ltr"]') && !!pv2.querySelector('li[dir="ltr"]'));
+    check('RTL: направление переживает перерендер', (() => {
       ed.setValue('ещё один абзац');
-      return !!el.shadowRoot.querySelector('.md-preview-content p[dir="auto"]');
+      return el.shadowRoot.querySelector('.md-preview-content p').getAttribute('dir') === 'ltr';
     })());
-    check('RTL: режим просмотра тоже помечен', (() => {
+    check('RTL: режим просмотра тоже размечен', (() => {
       ed.setValue('просмотр');
       ed.toggleView();
-      return !!el.shadowRoot.querySelector('.md-preview-content p[dir="auto"]');
+      return el.shadowRoot.querySelector('.md-preview-content p').getAttribute('dir') === 'ltr';
     })());
+  }
+
+  /* ===== 14. Полная поддержка RTL: направление документа ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const editorEl = () => el.shadowRoot.querySelector('.md-editor');
+    const previewEl = () => el.shadowRoot.querySelector('.md-preview-content');
+    check('RTL: русский документ — LTR по умолчанию', editorEl().getAttribute('dir') === 'ltr' && previewEl().getAttribute('dir') === 'ltr');
+
+    ed.toggleDir();
+    check('RTL: toggleDir переводит поле и предпросмотр на rtl', editorEl().getAttribute('dir') === 'rtl' && previewEl().getAttribute('dir') === 'rtl');
+    check('RTL: кнопка направления отражает состояние', el.shadowRoot.querySelector('.md-menubar button[aria-pressed="true"]') !== null);
+
+    // ed использует storage:false — для персиста проверим отдельный экземпляр
+    const p1 = w.document.createElement('div');
+    w.document.body.appendChild(p1);
+    const pd = w.MdEditor.mount(p1, { storageKey: 'rtl-persist' });
+    pd.toggleDir();
+    const p2 = w.document.createElement('div');
+    w.document.body.appendChild(p2);
+    const pd2 = w.MdEditor.mount(p2, { storageKey: 'rtl-persist' });
+    check('RTL: направление переживает перезагрузку (localStorage)', pd2.getValue !== undefined && p2.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
+
+    // автодетект при монтировании и переопределение опцией
+    const a = w.document.createElement('div');
+    w.document.body.appendChild(a);
+    w.MdEditor.mount(a, { storage: false, value: 'مرحبا بالعالم' });
+    check('RTL: автодетект по первой букве текста', a.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
+    const o = w.document.createElement('div');
+    w.document.body.appendChild(o);
+    w.MdEditor.mount(o, { storage: false, value: 'مرحبا', dir: 'ltr' });
+    check('RTL: явная опция dir сильнее автодетекта', o.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'ltr');
+
+    // атрибут data-md-dir на теге
+    const tag = w.document.createElement('md-editor');
+    tag.setAttribute('data-md-dir', 'rtl');
+    tag.setAttribute('data-md-text', 'привет');
+    tag.setAttribute('data-md-storage', 'off');
+    w.document.body.appendChild(tag);
+    check('RTL: data-md-dir на <md-editor>', tag.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
+
+    // открытие файла: направление определяется по содержимому
+    const f = w.document.createElement('div');
+    w.document.body.appendChild(f);
+    const fd = w.MdEditor.mount(f, { storage: false, file: new w.File(['مرحبا بالعالم'], 'عربي.md', { type: 'text/markdown' }) });
+    await sleep(50);
+    check('RTL: открытый файл переключает направление', f.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
   }
 
   /* ===== Итог ===== */
