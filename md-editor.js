@@ -79,6 +79,23 @@ function inlineMd(raw){
   s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => '<code>' + codes[+i] + '</code>');
   return s;
 }
+function renderParagraph(lines){
+  // CommonMark: перевод строки внутри абзаца — мягкий перенос (пробел);
+  // жёсткий перенос — два пробела или обратный слэш в конце строки
+  const bodies = lines.map(l => l.replace(/[ \t]+$/, ''));
+  let out = '';
+  bodies.forEach((body, idx) => {
+    if (idx) {
+      const hard = / {2,}$/.test(lines[idx - 1]) || /\\$/.test(bodies[idx - 1]);
+      out += hard ? '<br>' : ' ';
+    }
+    // маркер жёсткого переноса с строки не показывается; у последней строки
+    // висячий обратный слэш остаётся literal-ом (переноса дальше нет)
+    const isLast = idx === bodies.length - 1;
+    out += inlineMd(isLast ? body : body.replace(/\\$/, ''));
+  });
+  return '<p>' + out + '</p>';
+}
 function splitCells(line){
   let l = line.trim();
   if (l.startsWith('|')) l = l.slice(1);
@@ -184,7 +201,7 @@ function parseBlocks(lines){
     // (например, «# » без текста заголовка или одинокий «|» без таблицы),
     // отдаётся как обычный текст — главный цикл обязан сдвигаться всегда.
     if (!buf.length) { buf.push(lines[i]); i++; }
-    html += '<p>' + buf.map(inlineMd).join('<br>') + '</p>';
+    html += renderParagraph(buf);
   }
   return html;
 }
@@ -206,7 +223,8 @@ function lint(text){
     outsideFence.push(!inFence);
     if (/^\s*```/.test(l)) { inFence = !inFence; return; }
     if (inFence) return;
-    if (/[ \t]+$/.test(l)) issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы', fix: true });
+    const tw = (l.match(/[ \t]+$/) || [''])[0];
+    if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)', fix: true });
     if (((l.match(/`/g) || []).length) % 2 === 1) issues.push({ line: ln, type: 'warn', msg: 'Нечётное число обратных кавычек', fix: true });
     const hm = l.match(/^(#{1,6})(\S)/);
     if (hm) issues.push({ line: ln, type: 'error', msg: 'Нет пробела после #', fix: true });
@@ -619,7 +637,11 @@ class MdEditor {
       let l = l0, changed = false;
       if (/^(#{1,6})\S/.test(l)) { l = l.replace(/^(#{1,6})(\S)/, '$1 $2'); changed = true; }
       if (((l.match(/`/g) || []).length) % 2 === 1) { l += '`'; changed = true; }
-      if (/[ \t]+$/.test(l)) { l = l.replace(/[ \t]+$/, ''); changed = true; }
+      if (/[ \t]+$/.test(l)) {
+        // два пробела в конце — жёсткий перенос по CommonMark: нормализуем до ровно двух
+        const fixed = / {2}[ \t]*$/.test(l) ? l.replace(/[ \t]+$/, '  ') : l.replace(/[ \t]+$/, '');
+        if (fixed !== l) { l = fixed; changed = true; }
+      }
       if (changed) { lines[i] = l; fixes++; }
     }
     if (inFence) { lines.push('```'); fixes++; }

@@ -123,9 +123,13 @@ ed.destroy();
 - **Menu:** Open (`.md/.markdown/.txt`), Save as… (download), Clear tab, View mode.
 - **Tabs:** several documents at once; state survives page reloads (`localStorage`).
 - **Formatting toolbar:** H1/H2, bold, italic, quote, list, code block, link, table — selection-aware.
-- **Linter:** highlights Markdown problems with safe auto-fixes: trailing spaces, odd number
-  of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed code fence,
-  table rows with mismatched column counts (no autofix for the last one).
+- **Linter:** highlights Markdown problems with safe auto-fixes: excess trailing whitespace,
+  odd number of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed
+  code fence, table rows with mismatched column counts (no autofix for the last one).
+- **Line breaks per CommonMark:** a newline inside a paragraph is a soft break (renders as
+  a space, not a line split); a hard break is two trailing spaces or a backslash at the end
+  of a line. The linter's autofix never touches exactly two trailing spaces and normalizes
+  the excess.
 - **Live preview:** rendered next to the editor as a card; on narrow screens the toolbar becomes
   a horizontal strip and the floating ⇄ button toggles editor/preview.
 - **Text direction (RTL):** the "Direction" button switches the document between left-to-right
@@ -171,8 +175,12 @@ auto-initialization, and the distribution page itself.
 
 ## Limitations
 
-- The Markdown parser covers basic CommonMark/GFM (headings, emphasis, code, quotes, lists,
-  tables, links/images) — no extensions like footnotes, task lists, or LaTeX.
+- The parser implements a basic CommonMark/GFM subset: ATX headings, emphasis, code, quotes,
+  lists, tables, links/images, soft and hard line breaks. Not supported: setext headings
+  (`===` under text), indented code blocks (4 spaces), reference definitions and link titles,
+  single-underscore emphasis, autolinks in angle brackets, backslash escapes (except hard
+  breaks), multi-paragraph list items, footnotes, task lists, LaTeX. Raw HTML in the text is
+  deliberately escaped (see "Security").
 - `localStorage` is unavailable in some private modes; tab autosave silently disables and the
   editor keeps working.
 - Files larger than 10 MB open with a warning: reading and parsing that much text may occupy

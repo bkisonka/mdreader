@@ -126,7 +126,7 @@ async function main() {
     check('линтер: панель показана', panel.style.display === 'block');
     check('линтер: 3 проблемы найдены', el.shadowRoot.querySelectorAll('.md-lint-item').length === 3);
     el.shadowRoot.querySelector('.md-lint-fixbar button').click();
-    check('линтер: автофикс применился', ed.getValue() === 'строка с хвостовыми пробелами\n# Без пробела\nнезакрытый `код`\n');
+    check('линтер: автофикс применился (перенос сохранён как два пробела)', ed.getValue() === 'строка с хвостовыми пробелами  \n# Без пробела\nнезакрытый `код`\n');
 
     ed.setValue('```js\nvar x;');
     check('линтер: незакрытый фенс', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1);
@@ -421,6 +421,33 @@ async function main() {
     check('вкладки: Enter переключает вкладку', second.classList.contains('active'));
     second.dispatchEvent(new w.KeyboardEvent('keydown', { key: ' ' }));
     check('вкладки: Пробел тоже переключает (остаётся активной)', second.classList.contains('active'));
+  }
+
+  /* ===== 17. Переносы строк по CommonMark ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const pv = () => el.shadowRoot.querySelector('.md-preview-content');
+    // мягкий перенос: перевод строки внутри абзаца = пробел, а не <br>
+    ed.setValue('первая строка\nвторая строка');
+    check('переносы: мягкий перенос — пробел', pv().querySelectorAll('br').length === 0 &&
+      pv().querySelector('p').textContent === 'первая строка вторая строка');
+    // жёсткий перенос: два пробела в конце строки
+    ed.setValue('первая строка  \nвторая строка');
+    check('переносы: два пробела — жёсткий перенос <br>', pv().querySelectorAll('br').length === 1 &&
+      pv().querySelector('p').textContent === 'первая строкавторая строка');
+    // жёсткий перенос: обратный слэш, маркер не показывается
+    ed.setValue('первая строка\\\nвторая строка');
+    check('переносы: слэш — жёсткий перенос без следа маркера', pv().querySelectorAll('br').length === 1 &&
+      !pv().textContent.includes('\\'));
+    // одиночный хвостовой пробел — игнорируется, текст без лишнего пробела
+    ed.setValue('первая строка \nвторая строка');
+    check('переносы: один хвостовой пробел игнорируется', pv().querySelector('p').textContent === 'первая строка вторая строка');
+    // линтер: ровно два пробела — не ошибка; один — ошибка
+    ed.setValue('перенос корректный  \nхвост с одним пробелом \n');
+    const tw = el.shadowRoot.querySelectorAll('.md-lint-item');
+    check('линтер: два пробела — норм, один — замечание', tw.length === 1 &&
+      tw[0].dataset.line === '2');
   }
 
   /* ===== Итог ===== */
