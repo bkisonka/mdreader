@@ -535,10 +535,18 @@ class MdEditor {
     const t = this._activeTab();
     if (!t) return;
     t.text = this.editor.value;
-    this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(t.text)));
+    this._renderPreview(t.text);
     this._renderLinter(lint(t.text));
     this.renderTabs();
     this._emit('change', t.text);
+  }
+  _renderPreview(text){
+    this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text)));
+    // RTL: направление абзаца определяется по его первой букве (dir="auto"),
+    // языки с письмом справа налево выравниваются правильно; кириллица и
+    // латиница дают прежний результат — слева направо
+    this.preview.querySelectorAll('p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote')
+      .forEach(el => el.setAttribute('dir', 'auto'));
   }
   _renderLinter(issues){
     const p = this.linterPanel;
@@ -711,7 +719,7 @@ class MdEditor {
   _applyViewMode(){
     this.root.classList.toggle('md-view-mode', this.viewMode);
     const t = this._activeTab();
-    if (t) this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(t.text)));
+    if (t) this._renderPreview(t.text);
   }
 
   /* --- персист --- */

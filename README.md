@@ -124,7 +124,9 @@ ed.destroy();
   of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed code fence,
   table rows with mismatched column counts (no autofix for the last one).
 - **Live preview:** rendered next to the editor as a card; on narrow screens the toolbar becomes
-  a horizontal strip and the floating ⇄ button toggles editor/preview.
+  a horizontal strip and the floating ⇄ button toggles editor/preview. Paragraph direction is
+  detected automatically, so right-to-left languages (Arabic, Hebrew, Persian) render aligned
+  properly; Latin and Cyrillic text are unaffected.
 - **No hotkeys** — everything is reachable through buttons.
 
 ## Security

@@ -281,6 +281,31 @@ async function main() {
     }
   }
 
+  /* ===== 13. RTL: направление абзацев в предпросмотре ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    // dir=auto: направление определяет браузер по первой букве абзаца
+    ed.setValue('Смешанный абзац: مرحبا بالعالم\n\nو فقرة عربية بالكامل');
+    const pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('RTL: dir=auto на обоих абзацах', pv.querySelectorAll('p[dir="auto"]').length === 2);
+    ed.setValue('# Тест\n\n| a | b |\n|---|---|\n| x | y |\n\n- пункт\n\n> цитата');
+    const pv2 = el.shadowRoot.querySelector('.md-preview-content');
+    check('RTL: dir=auto на заголовке, ячейках, пунктах, цитате',
+      !!pv2.querySelector('h1[dir="auto"]') && !!pv2.querySelector('td[dir="auto"]') &&
+      !!pv2.querySelector('th[dir="auto"]') && !!pv2.querySelector('li[dir="auto"]') &&
+      !!pv2.querySelector('blockquote[dir="auto"]'));
+    check('RTL: атрибут переживает перерендер', (() => {
+      ed.setValue('ещё один абзац');
+      return !!el.shadowRoot.querySelector('.md-preview-content p[dir="auto"]');
+    })());
+    check('RTL: режим просмотра тоже помечен', (() => {
+      ed.setValue('просмотр');
+      ed.toggleView();
+      return !!el.shadowRoot.querySelector('.md-preview-content p[dir="auto"]');
+    })());
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));
