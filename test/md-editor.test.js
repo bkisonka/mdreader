@@ -481,6 +481,30 @@ async function main() {
     check('CM: внутрисловный * работает, зачёркивание на месте', has(/a<em>b<\/em>c/) && has(/<del>зачёркнутый<\/del>/));
   }
 
+  /* ===== 19. UTS #55: изоляция разметки при RTL-редактировании ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const sh = el.shadowRoot;
+    const mirror = () => sh.querySelector('.md-editor-mirror');
+    const container = () => sh.querySelector('.md-editor-container');
+    check('UTS55: по умолчанию слой скрыт, документ не искажается', !container().classList.contains('md-bidi-editor') && mirror().innerHTML === '');
+    ed.setValue('# Тест | таблица |');
+    ed.toggleDir();
+    check('UTS55: rtl включает декорирующий слой', container().classList.contains('md-bidi-editor') && mirror().getAttribute('dir') === 'rtl');
+    check('UTS55: знаки разметки обёрнуты в изоляты', (() => {
+      const h = mirror().innerHTML;
+      const tokens = h.match(/<span class="md-bidi-token">/g) || [];
+      return tokens.length >= 3 && h.includes('<span class="md-bidi-token">#</span>') && h.includes('|');
+    })());
+    check('UTS55: текст документа не изменился (изоляты только в отображении)', ed.getValue() === '# Тест | таблица |');
+    ed.setValue('новая строка | с пайпом');
+    check('UTS55: слой обновляется при вводе', mirror().innerHTML.includes('новая строка'));
+    ed.toggleDir();
+    check('UTS55: возврат в ltr убирает слой', !container().classList.contains('md-bidi-editor') && mirror().innerHTML === '');
+    check('UTS55: textarea сохраняет собственный цвет текста в ltr', !sh.querySelector('.md-editor-container').classList.contains('md-bidi-editor'));
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

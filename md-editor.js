@@ -282,6 +282,14 @@ function isTableSep(l){
   const cells = l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
   return cells.every(c => /^\s*:?-{2,}:?\s*$/.test(c));
 }
+/* --- UTS #55: изоляция символов разметки при отображении RTL-документа ---
+   Строка экранируется, затем каждый нейтральный знак разметки обёртывается
+   в span с unicode-bidi: isolate — он занимает своё логическое место и не
+   перемешивается с окружающим текстом. Символы в документ не вставляются. */
+const BIDI_TOKEN_RE = /(^#{1,6}(?=[ \t])|^[ \t]*>|^[ \t]*(?:[-*+]|\d{1,9}[.)])(?=[ \t])|\|+|`+|\*{1,3}|_{1,3}|~{1,2}|\[|\]|\(|\))/gm;
+function decorateForBidi(text){
+  return esc(text).replace(BIDI_TOKEN_RE, '<span class="md-bidi-token">$&</span>');
+}
 function isBlockStart(l){
   return /^\s*(`{3,}|~{3,})/.test(l) || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(l) ||
     /^ {0,3}>/.test(l) || /^ {0,3}[-*+][ \t]/.test(l) || /^ {0,3}\d{1,9}[.)][ \t]/.test(l) ||
@@ -560,6 +568,12 @@ const STYLE = [
 '.md-editor-container { flex:1; border-right:1px solid var(--md-border); display:flex; flex-direction:column; background:#fff; position:relative; min-width:0; }',
 '.md-editor { width:100%; height:100%; border:none; outline:none; resize:none; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; color:var(--md-text); background:#fff; caret-color:var(--md-accent); }',
 '.md-editor::placeholder { color:#94a3b8; }',
+/* UTS #55: при RTL символы разметки отображаются в изолятах (декорирующий слой
+   под прозрачным textarea), чтобы нейтральные знаки не перемешивались с текстом */
+'.md-editor-mirror { position:absolute; top:0; left:0; right:0; bottom:0; overflow:hidden; pointer-events:none; user-select:none; white-space:pre-wrap; overflow-wrap:break-word; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; color:var(--md-text); visibility:hidden; z-index:0; }',
+'.md-editor-mirror .md-bidi-token { unicode-bidi: isolate; direction: ltr; }',
+'.md-bidi-editor .md-editor { color:transparent; caret-color:var(--md-text); background:transparent; }',
+'.md-bidi-editor .md-editor-mirror { visibility:visible; }',
 /* превью: контент на карточке поверх приглушённой подложки */
 '.md-preview-container { flex:1; overflow-y:auto; background:var(--md-surface); padding:20px 28px 28px; min-width:0; scrollbar-width:thin; }',
 '.md-preview-content { max-width:860px; margin:0 auto; background:#fff; border:1px solid var(--md-border); border-radius:10px; padding:28px 36px 36px; line-height:1.7; color:var(--md-body); }',
@@ -683,13 +697,16 @@ class MdEditor {
     });
 
     this.editorContainer = mk('md-editor-container');
+    // декорирующий слой для RTL (UTS #55): разметка в изолятах, текст прозрачен
+    this.mirror = mk('md-editor-mirror');
+    this.mirror.setAttribute('aria-hidden', 'true');
     this.editor = document.createElement('textarea');
     this.editor.className = 'md-editor';
     this.editor.placeholder = 'Введите Markdown...';
     this.editor.spellcheck = false;
     this.linterPanel = mk('md-linter-panel');
     this.statusPill = mk('md-status-pill');
-    this.editorContainer.append(this.editor, this.linterPanel, this.statusPill);
+    this.editorContainer.append(this.mirror, this.editor, this.linterPanel, this.statusPill);
 
     this.previewContainer = mk('md-preview-container');
     this.preview = mk('md-preview-content');
@@ -735,6 +752,7 @@ class MdEditor {
       clearTimeout(this.saveTimer);
       this.saveTimer = setTimeout(() => this._persist(), 300);
     });
+    this.editor.addEventListener('scroll', () => this.syncMirror());
     this.linterPanel.addEventListener('click', e => {
       const item = e.target.closest('.md-lint-item');
       if (!item) return;
@@ -829,6 +847,7 @@ class MdEditor {
     this._renderPreview(t.text);
     this._renderLinter(lint(t.text));
     this.renderTabs();
+    this.syncMirror();
     this._emit('change', t.text);
   }
   _renderPreview(text){
@@ -1027,10 +1046,23 @@ class MdEditor {
     const dir = t && t.dir === 'rtl' ? 'rtl' : 'ltr';
     this.editor.setAttribute('dir', dir);
     this.preview.setAttribute('dir', dir);
+    this.mirror.setAttribute('dir', dir);
+    // UTS #55: в RTL-режиме разметка показывается в изолятах декорирующим слоем
+    this.editorContainer.classList.toggle('md-bidi-editor', dir === 'rtl');
     this.btnDir.setAttribute('aria-pressed', dir === 'rtl' ? 'true' : 'false');
     this.btnDir.title = dir === 'rtl'
       ? 'Направление текста: справа налево (переключить)'
       : 'Направление текста: слева направо (переключить)';
+    this.syncMirror();
+  }
+  syncMirror(){
+    const t = this._activeTab();
+    const dir = t && t.dir === 'rtl' ? 'rtl' : 'ltr';
+    if (dir !== 'rtl') { this.mirror.innerHTML = ''; return; } // LTR — слой не нужен
+    const src = this.editor.value;
+    this.mirror.innerHTML = src.length > 200000 ? esc(src) : decorateForBidi(src);
+    this.mirror.scrollTop = this.editor.scrollTop;
+    this.mirror.scrollLeft = this.editor.scrollLeft;
   }
   toggleDir(){
     const t = this._activeTab();

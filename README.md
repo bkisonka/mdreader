@@ -136,9 +136,12 @@ ed.destroy();
   and right-to-left — the editor pane and the whole preview follow, tables and lists mirror
   themselves. The direction of a new document and of an opened file is detected from its first
   letter; the chosen direction applies to the entire preview, while mixed-script fragments
-  inside a line are handled by the Unicode bidirectional algorithm. The choice is saved with
-  the document and can be set when embedding via the `dir` option or the `data-md-dir`
-  attribute. Latin and Cyrillic text are unaffected.
+  inside a line are handled by the Unicode bidirectional algorithm. In RTL mode the editor
+  displays markup characters as bidirectional isolates per UTS #55 (unicode-bidi: isolate on
+  a decorated layer), so neutral markup symbols do not scramble into the text; the document
+  content itself is never altered. The choice is saved with the document and can be set when
+  embedding via the `dir` option or the `data-md-dir` attribute. Latin and Cyrillic text are
+  unaffected.
 - **No hotkeys** — everything is reachable through buttons.
 
 ## Security
