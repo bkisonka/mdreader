@@ -175,6 +175,8 @@ auto-initialization, and the distribution page itself.
   tables, links/images) — no extensions like footnotes, task lists, or LaTeX.
 - `localStorage` is unavailable in some private modes; tab autosave silently disables and the
   editor keeps working.
+- Files larger than 10 MB open with a warning: reading and parsing that much text may occupy
+  the tab for a while.
 
 ## License
 

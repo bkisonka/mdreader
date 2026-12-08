@@ -86,7 +86,12 @@ function splitCells(line){
   return l.split('|').map(c => c.trim());
 }
 function isTableSep(l){
-  return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+  // Линейная проверка вместо регулярки с вложенными квантификаторами:
+  // прежний шаблон (\|\s*:?-{2,}:?\s*)* давал катастрофический бэктрекинг
+  // на длинных строках из пробелов (замер: 3,5 с на 50k символов)
+  if (!/-/.test(l)) return false;
+  const cells = l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
+  return cells.every(c => /^\s*:?-{2,}:?\s*$/.test(c));
 }
 function renderList(items){
   let html = '';
@@ -193,8 +198,12 @@ function lint(text){
   const issues = [];
   const lines = text.split('\n');
   let inFence = false;
+  // Состояние «строка вне блока кода» считается на первом проходе — иначе
+  // повторный скан с нуля для каждой строки-пайпа давал O(n^2) на каждый ввод
+  const outsideFence = [];
   lines.forEach((l, idx) => {
     const ln = idx + 1;
+    outsideFence.push(!inFence);
     if (/^\s*```/.test(l)) { inFence = !inFence; return; }
     if (inFence) return;
     if (/[ \t]+$/.test(l)) issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы', fix: true });
@@ -209,7 +218,7 @@ function lint(text){
   });
   if (inFence) issues.push({ line: lines.length, type: 'error', msg: 'Незакрытый блок кода', fix: true });
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim().startsWith('|') && i + 1 < lines.length && isTableSep(lines[i+1]) && !inFenceAt(lines, i)) {
+    if (lines[i].trim().startsWith('|') && i + 1 < lines.length && isTableSep(lines[i+1]) && outsideFence[i]) {
       const cols = splitCells(lines[i]).length;
       let j = i + 2;
       while (j < lines.length && lines[j].trim() && lines[j].indexOf('|') !== -1) {
@@ -222,11 +231,6 @@ function lint(text){
   }
   return issues;
 }
-function inFenceAt(lines, idx){
-  let f = false;
-  for (let k = 0; k < idx; k++) if (/^\s*```/.test(lines[k])) f = !f;
-  return f;
-}
 
 /* ===== Санитайзер: whitelist-обход DOM ===== */
 const SAFE_TAGS = new Set(['A','IMG','P','BR','HR','H1','H2','H3','H4','H5','H6',
@@ -237,7 +241,9 @@ const SAFE_ATTRS = {
   IMG: ['src','alt','title','loading'],
   TH: ['align'], TD: ['align'], OL: ['start'],
 };
-const SAFE_URL_RE = /^(?:https?:|mailto:|tel:|#|\/|\.\/|\.\.\/)/i;
+// Та же строгая проверка, что и в парсере (https?:// с двойным слэшем),
+// чтобы два эшелона фильтрации не расходились
+const SAFE_URL_RE = /^(?:https?:\/\/|mailto:|tel:|#|\/|\.\/|\.\.\/)/i;
 function sanitizeHTMLSafe(html){
   const tpl = document.createElement('template');
   tpl.innerHTML = String(html);
@@ -270,6 +276,7 @@ const STYLE = [
 '.md-app-root * { box-sizing:border-box; }',
 '.md-app-root button { font-family:inherit; color:inherit; }',
 '.md-app-root button:focus-visible { outline:2px solid var(--md-accent); outline-offset:2px; }',
+'.md-app-root [role="button"]:focus-visible { outline:2px solid var(--md-accent); outline-offset:2px; }',
 /* меню */
 '.md-menubar { display:flex; align-items:center; gap:2px; background:#fff; border-bottom:1px solid var(--md-border); padding:7px 10px; flex:0 0 auto; overflow-x:auto; scrollbar-width:thin; }',
 '.md-menubar button { padding:6px 10px; cursor:pointer; border:none; background:transparent; border-radius:6px; font-size:13px; line-height:1.2; white-space:nowrap; color:var(--md-muted); transition:background .12s ease,color .12s ease; }',
@@ -498,6 +505,9 @@ class MdEditor {
       const el = document.createElement('div');
       el.className = 'md-tab' + (t.id === this.activeId ? ' active' : '');
       el.title = this._tabTitle(t);
+      // вкладка доступна с клавиатуры: роль кнопки, фокус, Enter/Пробел
+      el.setAttribute('role', 'button');
+      el.tabIndex = 0;
       const nm = document.createElement('span');
       nm.textContent = this._tabTitle(t);
       el.appendChild(nm);
@@ -509,7 +519,11 @@ class MdEditor {
         cl.addEventListener('click', e => { e.stopPropagation(); this._closeTab(t.id); });
         el.appendChild(cl);
       }
-      el.addEventListener('click', () => this._switchTab(t.id));
+      const activate = () => this._switchTab(t.id);
+      el.addEventListener('click', activate);
+      el.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); activate(); }
+      });
       bar.appendChild(el);
     });
     const add = document.createElement('button');
@@ -645,6 +659,8 @@ class MdEditor {
 
   /* --- файлы --- */
   _readFile(f){
+    // Без ограничения размера: очень большой файл заморозит вкладку — предупреждаем
+    if (f.size > 10 * 1024 * 1024) this._status('Файл больше 10 МБ — открытие может занять время', 'info');
     const rd = new FileReader();
     rd.onload = () => {
       const name = f.name || 'файл.md';

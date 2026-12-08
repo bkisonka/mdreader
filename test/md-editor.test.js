@@ -386,6 +386,43 @@ async function main() {
     })());
   }
 
+  /* ===== 16. Расширенный аудит: фенсы для таблиц, разделители, санитайзер, клавиатура ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    // таблицы внутри кодоблока не линтуются, снаружи — линтуются (предрасчёт фенсов)
+    ed.setValue('```\n| a | b |\n|---|---|\n| только |\n```\n\n| a | b |\n|---|---|\n| только |\n');
+    const items = el.shadowRoot.querySelectorAll('.md-lint-item');
+    check('линтер: несоответствие колонок видно только вне кодоблока', items.length === 1 &&
+      el.shadowRoot.querySelector('.md-lint-item .md-lint-line').textContent === 'строка 9');
+
+    // семантика разделителя таблицы
+    ed.setValue('| a | b |\n|---|---|\n| c | d |');
+    check('разделитель: обычный распознаётся', !!el.shadowRoot.querySelector('.md-preview-content table'));
+    ed.setValue('| a | b |\n|:---:| --- |\n| c | d |');
+    check('разделитель: с выравниванием распознаётся', !!el.shadowRoot.querySelector('.md-preview-content table'));
+    ed.setValue('| a | b |\n| -x- | --- |\n| c | d |');
+    check('разделитель: мусорная ячейка не распознаётся', !el.shadowRoot.querySelector('.md-preview-content table'));
+
+    // санитайзер: https: без // больше не проходит второй эшелон
+    const frag = w.MdEditor.sanitizeHTMLSafe('<a href="https:no-slashes">t</a><a href="https://ok.example.com">k</a>');
+    const tmp = w.document.createElement('div');
+    tmp.appendChild(frag.cloneNode(true));
+    check('санитайзер: https: без // отброшен', !tmp.querySelectorAll('a')[0].hasAttribute('href'));
+    check('санитайзер: полноценный https сохранён', tmp.querySelectorAll('a')[1].getAttribute('href') === 'https://ok.example.com');
+
+    // клавиатурный доступ к вкладкам
+    const sh = el.shadowRoot;
+    sh.querySelector('.md-tab-add').click();
+    const tabs = sh.querySelectorAll('.md-tab');
+    check('вкладки: роль button и tabindex', tabs[0].getAttribute('role') === 'button' && tabs[0].tabIndex === 0);
+    const second = tabs[tabs.length - 2]; // перед кнопкой «+»
+    second.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter' }));
+    check('вкладки: Enter переключает вкладку', second.classList.contains('active'));
+    second.dispatchEvent(new w.KeyboardEvent('keydown', { key: ' ' }));
+    check('вкладки: Пробел тоже переключает (остаётся активной)', second.classList.contains('active'));
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));
