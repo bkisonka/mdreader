@@ -55,7 +55,7 @@ async function main() {
     ].join('\n'));
     const pv = el.shadowRoot.querySelector('.md-preview-content');
     check('парсер: h1', !!pv.querySelector('h1') && pv.querySelector('h1').textContent === 'Заголовок');
-    check('парсер: strong/em/s/code', !!pv.querySelector('strong') && !!pv.querySelector('em') && !!pv.querySelector('s') && !!pv.querySelector('code'));
+    check('парсер: strong/em/del/code', !!pv.querySelector('strong') && !!pv.querySelector('em') && !!pv.querySelector('del') && !!pv.querySelector('code'));
     check('парсер: ссылка', !!pv.querySelector('a[href="https://example.com/page"]'));
     check('парсер: картинка', !!pv.querySelector('img[src="https://example.com/i.png"]'));
     check('парсер: вложенный список', !!pv.querySelector('ul li ul li'));
@@ -370,10 +370,10 @@ async function main() {
       }
     }
     check('вырожденный ввод не зацикливает парсер', true);
-    check('«# » отдаётся как текст', (() => {
+    check('«# » — пустой заголовок по CommonMark, без зависания', (() => {
       ed.setValue('# ');
       const pv = el.shadowRoot.querySelector('.md-preview-content');
-      return pv.textContent.trim() === '#';
+      return pv.querySelector('h1') !== null && pv.querySelector('h1').textContent === '';
     })());
     check('таблица после одинокой «|» рендерится', (() => {
       ed.setValue('| a | b |\n|---|---|\n| c | d |');
@@ -448,6 +448,37 @@ async function main() {
     const tw = el.shadowRoot.querySelectorAll('.md-lint-item');
     check('линтер: два пробела — норм, один — замечание', tw.length === 1 &&
       tw[0].dataset.line === '2');
+  }
+
+  /* ===== 18. CommonMark: акценты, ссылки, автоссылки, setext, экранирование ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const pv = () => el.shadowRoot.querySelector('.md-preview-content');
+    const html = () => pv().innerHTML;
+    const has = re => re.test(html());
+    ed.setValue('_курсив_ и __жирный__ и a_b_c и ***foo***');
+    check('CM: _курсив_, __жирный__, a_b_c literal, ***foo***', has(/<em>курсив<\/em>/) &&
+      has(/<strong>жирный<\/strong>/) && has(/a_b_c/) && !/a<em>b<\/em>c/.test(html()) &&
+      has(/<em><strong>foo<\/strong><\/em>/));
+    ed.setValue('\\*не акцент\\* и `код` и ``a ` b``');
+    check('CM: экранирование и код-спаны', has(/\*не акцент\*/) && !has(/<em>/) &&
+      has(/<code>код<\/code>/) && has(/<code>a ` b<\/code>/));
+    ed.setValue('[т](https://x.example "Тайтл") и [д]<https://a.example> и мыло <u@v.example>');
+    check('CM: заголовок в ссылке и автоссылки', has(/title="Тайтл"/) &&
+      has(/href="https:\/\/a.example"/) && has(/href="mailto:u@v.example"/));
+    ed.setValue('[т][ид]\n\n[ид]: https://ref.example "Реф"');
+    check('CM: ссылки-определения работают и не рендерятся', has(/href="https:\/\/ref.example"/) &&
+      has(/title="Реф"/) && !html().includes('[ид]:'));
+    ed.setValue('Заголовок-текст\n=====\n\nПодзаголовок\n---\n\n    код с отступом');
+    check('CM: setext-заголовки и блок кода с отступом', has(/<h1>Заголовок-текст<\/h1>/) &&
+      has(/<h2>Подзаголовок<\/h2>/) && has(/<pre><code>код с отступом<\/code><\/pre>/));
+    ed.setValue('| л | ц | п |\n|:---|:---:|---:|\n| 1 | 2 | 3 |');
+    check('CM/GFM: выравнивание колонок таблицы', has(/align="left"/) && has(/align="center"/) && has(/align="right"/));
+    ed.setValue('- пункт\n  продолжение\n\n- второй');
+    check('CM: продолжение и многоабзацность пунктов', has(/пункт продолжение/) && has(/<li><p>второй<\/p><\/li>/));
+    ed.setValue('a*b*c и ~~зачёркнутый~~');
+    check('CM: внутрисловный * работает, зачёркивание на месте', has(/a<em>b<\/em>c/) && has(/<del>зачёркнутый<\/del>/));
   }
 
   /* ===== Итог ===== */

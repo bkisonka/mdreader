@@ -175,12 +175,12 @@ auto-initialization, and the distribution page itself.
 
 ## Limitations
 
-- The parser implements a basic CommonMark/GFM subset: ATX headings, emphasis, code, quotes,
-  lists, tables, links/images, soft and hard line breaks. Not supported: setext headings
-  (`===` under text), indented code blocks (4 spaces), reference definitions and link titles,
-  single-underscore emphasis, autolinks in angle brackets, backslash escapes (except hard
-  breaks), multi-paragraph list items, footnotes, task lists, LaTeX. Raw HTML in the text is
-  deliberately escaped (see "Security").
+- The parser implements CommonMark plus GFM tables and strikethrough: ATX and setext
+  headings, emphasis (delimiter-flanking rules, including intraword `_`), backslash escapes,
+  code spans, code blocks (fenced and indented), quotes with lazy continuation, lists with
+  multi-paragraph items, links (inline with titles, reference definitions, shortcut),
+  autolinks, soft and hard line breaks. Not supported: footnotes, task lists, LaTeX;
+  raw HTML is deliberately escaped (see "Security").
 - `localStorage` is unavailable in some private modes; tab autosave silently disables and the
   editor keeps working.
 - Files larger than 10 MB open with a warning: reading and parsing that much text may occupy

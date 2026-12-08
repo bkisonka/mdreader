@@ -38,7 +38,6 @@ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').rep
 function uid(){ return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
 
 /* ===== Парсер Markdown (чистые функции, строка -> строка) ===== */
-function escapeHtml(s){ return esc(s); }
 function safeHref(u){
   // Управляющие символы и пробелы вырезаются: иначе обход вида "java\tscript:" / " javascript:"
   const s = String(u).replace(/[\s\u0000-\u001F\u007F]/g, '');
@@ -52,34 +51,207 @@ function detectDirection(text){
   if (!m) return 'ltr';
   return RTL.test(m[0]) ? 'rtl' : 'ltr';
 }
-function inlineMd(raw){
-  const codes = [];
-  let s = raw.replace(/`([^`\n]+)`/g, (m, c) => { codes.push(esc(c)); return '\u0000' + (codes.length - 1) + '\u0000'; });
-  s = esc(s);
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/__([^_\n]+)__/g, '<b>$1</b>');
-  s = s.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
-  s = s.replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
-  // URL может содержать пробелы/кавычки внутри "<...>"; атрибуты кодируются полностью, иначе " на вылет из атрибута
-  const encAttr = v => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/'/g, '&#39;');
-  const linkRe = /(!?)\[([^\]]*)\]\(\s*(<[^>]*>|[^)\s]*)\s*\)/g;
-  // dest уже прошёл esc() — восстанавливаем исходные символы, иначе & задваивается (&amp;amp;)
-  const unescEnt = v => v.replace(/&(amp|lt|gt|quot|#39);/g, (e, ent) => ({ amp:'&', lt:'<', gt:'>', quot:'"', '#39':'\'' })[ent]);
-  s = s.replace(linkRe, (m, bang, label, dest) => {
-    let url = dest;
-    if (url.startsWith('<') && url.endsWith('>')) url = url.slice(1, -1);
-    else if (url.startsWith('&lt;') && url.endsWith('&gt;')) url = url.slice(4, -4); // esc() превратил <...> в &lt;...&gt;
-    url = unescEnt(url);
-    if (!safeHref(url)) return m;
-    const href = encAttr(url);
-    return bang
-      ? '<img src="' + href + '" alt="' + encAttr(label) + '" loading="lazy">'
-      : '<a href="' + href + '" target="_blank" rel="noopener">' + label + '</a>';
-  });
-  s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => '<code>' + codes[+i] + '</code>');
-  return s;
+const encAttr = v => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/'/g, '&#39;');
+const ASCII_PUNCT = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+function isPunct(ch){ return ch !== undefined && ASCII_PUNCT.test(ch); }
+function isWsChar(ch){ return ch !== undefined && /\s/.test(ch); }
+
+/* --- инлайновый разбор: экранирования, код-спаны, автоссылки, ссылки, акценты ---
+   Алгоритм акцентов — по CommonMark: серии разделителей с правилами фланкинга
+   (открытия/закрытия), стек пар, правило «сумма длин кратна трём». */
+// Без флага y: exec ищет ближайший спецсимвол от lastIndex — при его
+// отсутствии в текущей позиции остаток строки нельзя выбрасывать
+const INLINE_SPECIAL = /[\\`<_~[*]/;
+function renderInline(raw, refs, depth){
+  depth = depth || 0;
+  const nodes = [];
+  let text = '';
+  const flush = () => { if (text) { nodes.push({ t: 'text', s: text }); text = ''; } };
+  const pushHtml = h => { flush(); nodes.push({ t: 'html', h }); };
+  const pushDelim = (ch, n, canOpen, canClose) => { flush(); nodes.push({ t: 'del', ch, n, canOpen, canClose, orig: n }); };
+  let i = 0;
+  let delims = 0;
+  while (i < raw.length) {
+    INLINE_SPECIAL.lastIndex = i;
+    const jump = INLINE_SPECIAL.exec(raw);
+    if (!jump) { text += esc(raw.slice(i)); i = raw.length; continue; }
+    if (jump.index > i) { text += esc(raw.slice(i, jump.index)); i = jump.index; }
+    const c = raw[i];
+    // экранирование: обратный слэш + знак пунктуации -> literal
+    if (c === '\\' && i + 1 < raw.length && isPunct(raw[i + 1])) {
+      text += esc(raw[i + 1]); i += 2; continue;
+    }
+    // код-спан: серия из N кавычек закрывается ровно N
+    if (c === '`') {
+      let n = 0; while (raw[i + n] === '`') n++;
+      let found = -1;
+      for (let j = i + n; j < raw.length; ) {
+        if (raw[j] !== '`') { j++; continue; }
+        let m = 0; while (raw[j + m] === '`') m++;
+        if (m === n) { found = j; break; }
+        j += m;
+      }
+      if (found !== -1) {
+        let content = raw.slice(i + n, found).replace(/\n/g, ' ');
+        if (content.length > 2 && content[0] === ' ' && content[content.length - 1] === ' ' && content.trim()) content = content.slice(1, -1);
+        pushHtml('<code>' + esc(content) + '</code>');
+        i = found + n; continue;
+      }
+      text += esc(raw.slice(i, i + n)); i += n; continue;
+    }
+    // автоссылки <https://…> и <mail@…>
+    if (c === '<') {
+      const rest = raw.slice(i);
+      const url = rest.match(/^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^ \t<>]*)>/);
+      const mail = rest.match(/^<([\w.+-]+@[\w-]+(?:\.[\w-]+)+)>/);
+      const m = url || mail;
+      if (m) {
+        const addr = m[1];
+        const href = url ? addr : 'mailto:' + addr;
+        if (safeHref(href)) {
+          pushHtml('<a href="' + encAttr(href) + '">' + esc(addr) + '</a>');
+          i += m[0].length; continue;
+        }
+      }
+      text += esc('<'); i++; continue;
+    }
+    // ссылка или картинка (инлайн / по определению / короткая)
+    if (c === '[') {
+      const isImg = i > 0 && raw[i - 1] === '!';
+      const li = depth < 30 ? parseLinkAt(raw, i, refs, depth) : null;
+      if (li) {
+        if (isImg) { text = text.replace(/!$/, ''); flush(); }
+        pushHtml(li.html); i = li.end; continue;
+      }
+      text += esc('['); i++; continue;
+    }
+    // серии разделителей акцентов
+    if (c === '*' || c === '_' || c === '~') {
+      let n = 0; while (raw[i + n] === c) n++;
+      if (c === '~' && n > 2 || delims >= 5000) { text += esc(raw.slice(i, i + n)); i += n; continue; }
+      const prev = i > 0 ? raw[i - 1] : '\n';
+      const next = i + n < raw.length ? raw[i + n] : '\n';
+      const leftF = !isWsChar(next) && (!isPunct(next) || isWsChar(prev) || isPunct(prev));
+      const rightF = !isWsChar(prev) && (!isPunct(prev) || isWsChar(next) || isPunct(next));
+      let canOpen = leftF, canClose = rightF;
+      if (c === '_') { // подчёркивание не бывает внутрисловным
+        canOpen = leftF && (!rightF || isPunct(prev));
+        canClose = rightF && (!leftF || isPunct(next));
+      }
+      delims++;
+      pushDelim(c, n, canOpen, canClose);
+      i += n; continue;
+    }
+    text += esc(c); i++;
+  }
+  flush();
+  resolveDelims(nodes);
+  return nodes.map(n => n.t === 'del' ? esc(n.ch.repeat(n.n)) : (n.t === 'html' ? n.h : n.s)).join('');
 }
-function renderParagraph(lines){
+function resolveDelims(nodes){
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const stack = [];
+    for (let idx = 0; idx < nodes.length; idx++) {
+      const n = nodes[idx];
+      if (n.t !== 'del') continue;
+      if (n.canOpen) stack.push(idx);
+      if (n.canClose && stack.length) {
+        let oi = -1;
+        for (let s = stack.length - 1; s >= 0; s--) {
+          const cand = stack[s];
+          if (cand === idx) continue; // разделитель не парится сам с собой
+          const o = nodes[cand];
+          if (!o || o.t !== 'del' || o.ch !== n.ch) continue;
+          if (n.ch !== '~' && (o.orig + n.orig) % 3 === 0 && !(o.orig % 3 === 0 && n.orig % 3 === 0)) continue;
+          oi = cand; break;
+        }
+        if (oi === -1) { n.canClose = false; continue; }
+        const o = nodes[oi];
+        const use = n.ch === '~' ? Math.min(o.n, n.n) : (o.n >= 2 && n.n >= 2 ? 2 : 1);
+        const tag = n.ch === '~' ? 'del' : (use === 2 ? 'strong' : 'em');
+        nodes.splice(idx, 0, { t: 'html', h: '</' + tag + '>' });
+        nodes.splice(oi + 1, 0, { t: 'html', h: '<' + tag + '>' });
+        o.n -= use; n.n -= use;
+        if (o.n <= 0) nodes.splice(oi, 1);
+        if (n.n <= 0) { const ci = nodes.indexOf(n); if (ci !== -1) nodes.splice(ci, 1); }
+        changed = true;
+        break; // пересобираем стек после изменения узлов
+      }
+    }
+  }
+}
+function parseLinkAt(raw, i, refs, depth){
+  // i указывает на '['; картинка определяется по предшествующему '!'
+  const isImage = raw[i - 1] === '!';
+  const pos = i + 1;
+  // закрывающая ] с учётом вложенности и экранирования
+  let depthBr = 1, labelEnd = -1;
+  for (let j = pos; j < raw.length; j++) {
+    if (raw[j] === '\\') { j++; continue; }
+    if (raw[j] === '[') depthBr++;
+    else if (raw[j] === ']') { depthBr--; if (!depthBr) { labelEnd = j; break; } }
+  }
+  if (labelEnd === -1) return null;
+  const label = raw.slice(pos, labelEnd);
+  let k = labelEnd + 1;
+  let dest = null, title = null, end = -1;
+  if (raw[k] === '(') {
+    k++;
+    while (k < raw.length && /[ \t]/.test(raw[k])) k++;
+    let d = '';
+    if (raw[k] === '<') {
+      const close = raw.indexOf('>', k + 1);
+      if (close === -1) return null;
+      d = raw.slice(k + 1, close);
+      k = close + 1;
+    } else {
+      let bal = 0;
+      while (k < raw.length) {
+        const ch = raw[k];
+        if (ch === '\\' && k + 1 < raw.length) { d += raw.slice(k, k + 2); k += 2; continue; }
+        if (isWsChar(ch) && !bal) break;
+        if (ch === '(') bal++;
+        else if (ch === ')') { if (!bal) break; bal--; }
+        d += ch; k++;
+      }
+    }
+    while (k < raw.length && /[ \t]/.test(raw[k])) k++;
+    if (k < raw.length && (raw[k] === '"' || raw[k] === "'" || raw[k] === '(')) {
+      const closeCh = raw[k] === '(' ? ')' : raw[k];
+      const closeIdx = raw.indexOf(closeCh, k + 1);
+      if (closeIdx !== -1) {
+        title = raw.slice(k + 1, closeIdx);
+        k = closeIdx + 1;
+        while (k < raw.length && /[ \t]/.test(raw[k])) k++;
+      }
+    }
+    if (raw[k] !== ')') return null;
+    dest = d;
+    end = k + 1;
+  } else if (raw[k] === '[') {
+    const close = raw.indexOf(']', k + 1);
+    if (close === -1) return null;
+    let id = raw.slice(k + 1, close).trim().toLowerCase();
+    if (!id) id = label.trim().toLowerCase();
+    end = close + 1;
+    const def = refs && refs[id];
+    if (!def) return null;
+    dest = def.url; title = def.title;
+  } else {
+    const id = label.trim().toLowerCase();
+    const def = refs && refs[id];
+    if (!def) return null;
+    dest = def.url; title = def.title;
+    end = labelEnd + 1;
+  }
+  if (dest === null || !safeHref(dest)) return null;
+  const t = title ? ' title="' + encAttr(title) + '"' : '';
+  if (isImage) return { html: '<img src="' + encAttr(dest) + '" alt="' + encAttr(label) + '"' + t + ' loading="lazy">', end };
+  return { html: '<a href="' + encAttr(dest) + '" target="_blank" rel="noopener"' + t + '>' + renderInline(label, refs, depth + 1) + '</a>', end };
+}
+function renderParagraph(lines, refs, tight){
   // CommonMark: перевод строки внутри абзаца — мягкий перенос (пробел);
   // жёсткий перенос — два пробела или обратный слэш в конце строки
   const bodies = lines.map(l => l.replace(/[ \t]+$/, ''));
@@ -89,12 +261,12 @@ function renderParagraph(lines){
       const hard = / {2,}$/.test(lines[idx - 1]) || /\\$/.test(bodies[idx - 1]);
       out += hard ? '<br>' : ' ';
     }
-    // маркер жёсткого переноса с строки не показывается; у последней строки
+    // маркер жёсткого переноса со строки не показывается; у последней строки
     // висячий обратный слэш остаётся literal-ом (переноса дальше нет)
     const isLast = idx === bodies.length - 1;
-    out += inlineMd(isLast ? body : body.replace(/\\$/, ''));
+    out += renderInline(isLast ? body : body.replace(/\\$/, ''), refs);
   });
-  return '<p>' + out + '</p>';
+  return tight ? out : '<p>' + out + '</p>';
 }
 function splitCells(line){
   let l = line.trim();
@@ -110,104 +282,173 @@ function isTableSep(l){
   const cells = l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
   return cells.every(c => /^\s*:?-{2,}:?\s*$/.test(c));
 }
-function renderList(items){
-  let html = '';
-  const walk = (nodes, ordered, startNum, level) => {
-    const tag = ordered ? 'ol' : 'ul';
-    html += '<' + tag + (ordered && startNum && startNum !== 1 && level === 0 ? ' start="' + startNum + '"' : '') + '>';
-    nodes.forEach(n => {
-      html += '<li>' + inlineMd(n.it.text);
-      if (n.children.length) walk(n.children, n.children[0].it.ordered, n.children[0].it.num, level + 1);
-      html += '</li>';
-    });
-    html += '</' + tag + '>';
-  };
-  walk((() => {
-    const root = { children: [] };
-    const stack = [{ indent: -1, node: root }];
-    for (const it of items) {
-      while (stack.length > 1 && stack[stack.length-1].indent >= it.indent) stack.pop();
-      const node = { it, children: [] };
-      stack[stack.length-1].node.children.push(node);
-      stack.push({ indent: it.indent, node });
-    }
-    return root.children;
-  })(), items.length ? items[0].ordered : false, items.length ? items[0].num : 1, 0);
-  return html;
+function isBlockStart(l){
+  return /^\s*(`{3,}|~{3,})/.test(l) || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(l) ||
+    /^ {0,3}>/.test(l) || /^ {0,3}[-*+][ \t]/.test(l) || /^ {0,3}\d{1,9}[.)][ \t]/.test(l) ||
+    l.trim().startsWith('|') || /^( {4,}|\t)/.test(l) ||
+    /^ {0,3}(?:- *){3,}$/.test(l) || /^ {0,3}(?:\* *){3,}$/.test(l) || /^ {0,3}(?:_ *){3,}$/.test(l);
 }
-function parseBlocks(lines){
+function parseList(lines, start, refs){
+  const first = lines[start].match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
+  const baseIndent = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  const startNum = ordered ? parseInt(first[2], 10) : 0;
+  const contentCol = baseIndent + first[2].length + first[3].length;
+  const items = [];
+  let cur = null;
+  let loose = false;
+  let i = start;
+  while (i < lines.length) {
+    const l = lines[i];
+    const indent = l.match(/^\s*/)[0].length;
+    const m = l.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
+    if (!l.trim()) { if (cur) cur.content.push(''); i++; continue; }
+    if (m && indent === baseIndent) {
+      const isOrd = /\d/.test(m[2]);
+      // смена типа маркера на том же уровне — конец списка (по CommonMark)
+      if (cur && isOrd !== ordered) break;
+      if (cur && cur.content.some(x => !x.trim())) loose = true;
+      cur = { content: m[4] !== undefined ? [m[4]] : [''] };
+      items.push(cur);
+      i++; continue;
+    }
+    if (cur && indent >= contentCol) { cur.content.push(l.slice(contentCol)); i++; continue; }
+    if (cur && indent > baseIndent) { cur.content.push(l.slice(indent)); i++; continue; }
+    if (cur && cur.content.length && cur.content[cur.content.length - 1].trim() && !isBlockStart(l)) {
+      cur.content.push(l); i++; continue; // ленивое продолжение абзаца пункта
+    }
+    break;
+  }
+  const html = items.map(it => {
+    while (it.content.length && !it.content[it.content.length - 1].trim()) it.content.pop();
+    return '<li>' + parseBlocks(it.content, { refs, tight: !loose }) + '</li>';
+  }).join('');
+  const tag = ordered ? 'ol' : 'ul';
+  const open = '<' + tag + (ordered && startNum !== 1 ? ' start="' + startNum + '"' : '') + '>';
+  return { html: open + html + '</' + tag + '>', next: i };
+}
+function parseBlocks(lines, opts){
+  opts = opts || {};
+  const refs = opts.refs || {};
+  const tight = !!opts.tight;
   let html = '';
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const fence = line.match(/^\s*```(.*)$/);
-    if (fence) {
-      const buf = []; i++;
-      while (i < lines.length && !/^\s*```/.test(lines[i])) { buf.push(lines[i]); i++; }
-      if (i < lines.length) i++;
-      html += '<pre><code>' + escapeHtml(buf.join('\n')) + '</code></pre>';
-      continue;
-    }
     if (!line.trim()) { i++; continue; }
-    const h = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
-    if (h) { html += '<h' + h[1].length + '>' + inlineMd(h[2]) + '</h' + h[1].length + '>'; i++; continue; }
-    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { html += '<hr>'; i++; continue; }
-    if (line.trim().startsWith('|') && i + 1 < lines.length && isTableSep(lines[i+1])) {
-      const head = splitCells(line);
-      i += 2;
-      let body = '';
-      while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) {
-        const cells = splitCells(lines[i]);
-        body += '<tr>' + cells.map(c => '<td>' + inlineMd(c) + '</td>').join('') + '</tr>';
+
+    // блок кода с отступом (4+ пробела или табуляция)
+    if (/^( {4,}|\t)/.test(line)) {
+      const buf = [];
+      while (i < lines.length && (/^( {4,}|\t)/.test(lines[i]) || !lines[i].trim())) {
+        buf.push(/^( {4,}|\t)/.test(lines[i]) ? lines[i].replace(/^(\t| {4})/, '') : '');
         i++;
       }
-      html += '<table><thead><tr>' + head.map(c => '<th>' + inlineMd(c) + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table>';
+      while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
+      html += '<pre><code>' + esc(buf.join('\n')) + '</code></pre>';
       continue;
     }
-    if (/^\s*&gt;\s?|^>\s?/.test(line)) {
+
+    // забор кода (``` или ~~~)
+    if (/^ {0,3}(`{3,}|~{3,})/.test(line)) {
+      const buf = []; i++;
+      while (i < lines.length && !/^ {0,3}(`{3,}|~{3,})\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      html += '<pre><code>' + esc(buf.join('\n')) + '</code></pre>';
+      continue;
+    }
+
+    // ATX-заголовок (может быть пустым; закрывающие решётки убираются)
+    const h = line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$/);
+    if (h) {
+      const lvl = h[1].length;
+      html += '<h' + lvl + '>' + renderInline(h[2] || '', refs) + '</h' + lvl + '>';
+      i++; continue;
+    }
+
+    // тематический разрыв
+    if (/^ {0,3}(?:- *){3,}$/.test(line) || /^ {0,3}(?:\* *){3,}$/.test(line) || /^ {0,3}(?:_ *){3,}$/.test(line)) {
+      html += '<hr>'; i++; continue;
+    }
+
+    // цитата (с ленивым продолжением абзаца)
+    if (/^ {0,3}>/.test(line)) {
       const buf = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) { buf.push(lines[i].replace(/^>\s?/, '')); i++; }
-      html += '<blockquote>' + parseBlocks(buf) + '</blockquote>';
-      continue;
-    }
-    const liRe = /^(\s*)([-*+])\s+(.*)$/, olRe = /^(\s*)(\d+)[.)]\s+(.*)$/;
-    if (liRe.test(line) || olRe.test(line)) {
-      const items = [];
       while (i < lines.length) {
-        const l = lines[i];
-        let m = l.match(liRe);
-        const ordered = m ? false : !!(m = l.match(olRe));
-        if (m) {
-          // смена типа маркера на уровне первого элемента — новый список (по CommonMark)
-          if (items.length && ordered !== items[0].ordered && m[1].length <= items[0].indent) break;
-          items.push({ indent: m[1].length, ordered, text: m[3], num: ordered ? +m[2] : undefined });
-          i++; continue;
+        if (/^ {0,3}>/.test(lines[i])) { buf.push(lines[i].replace(/^ {0,3}> ?/, '')); i++; continue; }
+        if (lines[i].trim() && buf.length && buf[buf.length - 1].trim() && !isBlockStart(lines[i])) {
+          buf.push(lines[i]); i++; continue;
         }
-        if (!l.trim() && i + 1 < lines.length && (liRe.test(lines[i+1]) || olRe.test(lines[i+1]))) { i++; continue; }
         break;
       }
-      html += renderList(items);
+      html += '<blockquote>' + parseBlocks(buf, { refs, tight: false }) + '</blockquote>';
       continue;
     }
-    const buf = [];
-    while (i < lines.length && lines[i].trim()
-           && !/^\s*```/.test(lines[i]) && !/^#{1,6}\s/.test(lines[i])
-           && !/^>/.test(lines[i]) && !liRe.test(lines[i]) && !olRe.test(lines[i])
-           && !/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i])
-           && !(lines[i].trim().startsWith('|'))) {
-      buf.push(lines[i]); i++;
+
+    // GFM-таблица с выравниванием из разделителя
+    if (line.trim().startsWith('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const head = splitCells(line);
+      const alignOf = c => { const t = c.trim(); return /^:.*:$/.test(t) ? 'center' : /:$/.test(t) ? 'right' : /^:/.test(t) ? 'left' : null; };
+      const aligns = splitCells(lines[i + 1]).map(alignOf);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) { rows.push(splitCells(lines[i])); i++; }
+      const cell = (tag, c, a) => '<' + tag + (a ? ' align="' + a + '"' : '') + '>' + renderInline(c, refs) + '</' + tag + '>';
+      html += '<table><thead><tr>' + head.map((c, ci) => cell('th', c, aligns[ci])).join('') + '</tr></thead><tbody>' +
+        rows.map(r => '<tr>' + head.map((c, ci) => cell('td', r[ci] || '', aligns[ci])).join('') + '</tr>').join('') + '</tbody></table>';
+      continue;
     }
-    // Страховка от зацикливания: строка, которую не взял ни один блок
-    // (например, «# » без текста заголовка или одинокий «|» без таблицы),
+
+    // список (многоабзацные пункты, ленивое продолжение, вложенность через рекурсию)
+    if (/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+|$)/.test(line)) {
+      const res = parseList(lines, i, refs);
+      html += res.html; i = res.next; continue;
+    }
+
+    // абзац (+ setext-заголовок: строка текста, затем === или ---)
+    const buf = [];
+    let setext = 0;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (!l.trim()) break;
+      if (buf.length && /^ {0,3}(=+|-+)\s*$/.test(l)) { setext = l.trim()[0] === '=' ? 1 : 2; i++; break; }
+      if (buf.length && isBlockStart(l)) break;
+      buf.push(l); i++;
+    }
+    // Страховка от зацикливания: строка, которую не взял ни один блок,
     // отдаётся как обычный текст — главный цикл обязан сдвигаться всегда.
     if (!buf.length) { buf.push(lines[i]); i++; }
-    html += renderParagraph(buf);
+    if (setext) {
+      html += '<h' + setext + '>' + renderInline(buf.map(x => x.replace(/[ \t]+$/, '')).join(' '), refs) + '</h' + setext + '>';
+    } else {
+      html += renderParagraph(buf, refs, tight);
+    }
   }
   return html;
 }
 function parseMarkdown(text){
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  return parseBlocks(lines);
+  // предпроход: определения ссылок (вне блоков кода) собираются и не рендерятся
+  const refs = {};
+  const kept = [];
+  let inFence = false, fenceLen = 0;
+  for (const l of lines) {
+    const fm = l.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fm) {
+      if (!inFence) { inFence = true; fenceLen = fm[1].length; }
+      else if (fm[1].length >= fenceLen && l.trim().startsWith(fm[1][0])) { inFence = false; }
+      kept.push(l); continue;
+    }
+    if (!inFence) {
+      const d = l.match(/^\[([^\]]+)\]:\s*(?:<([^<>]*)>|(\S+))(?:\s+(?:"([^"]*)"|'([^']*)'|\(([^()]*)\)))?\s*$/);
+      if (d && (d[2] !== undefined || d[3] !== undefined)) {
+        const id = d[1].trim().toLowerCase();
+        if (id) { refs[id] = { url: d[2] !== undefined ? d[2] : d[3], title: d[4] || d[5] || d[6] || null }; continue; }
+      }
+    }
+    kept.push(l);
+  }
+  return parseBlocks(kept, { refs, tight: false });
 }
 
 /* ===== Линтер ===== */
