@@ -556,11 +556,9 @@ class MdEditor {
   }
   _renderPreview(text){
     this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text)));
-    // RTL: направление каждого блока — по его тексту (detectDirection), а не dir="auto":
-    // у контейнеров с вложенными элементами (например, цитат) браузерный автодетект
-    // не заглядывает в потомков и ошибочно даёт ltr
-    this.preview.querySelectorAll('p,h1,h2,h3,h4,h5,h6,li,td,th,blockquote')
-      .forEach(el => el.setAttribute('dir', detectDirection(el.textContent)));
+    // Направление блоков предпросмотра не прописывается жёстко: они наследуют
+    // направление документа от контейнера и следуют за кнопкой «Направление».
+    // Разноязычные куски внутри строки расставляет двунаправленный алгоритм Unicode.
   }
   _renderLinter(issues){
     const p = this.linterPanel;

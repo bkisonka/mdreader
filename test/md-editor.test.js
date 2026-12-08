@@ -281,32 +281,28 @@ async function main() {
     }
   }
 
-  /* ===== 13. RTL: направление абзацев в предпросмотре ===== */
+  /* ===== 13. RTL: направление предпросмотра следует за документом ===== */
   {
     const w = makeDom();
     const { el, ed } = mountFresh(w);
-    // направление блока определяется по его тексту; цитата — контейнер с вложенным абзацем,
-    // поэтому направление вычисляется в коде, а не браузерным dir="auto"
+    // модель: направление документа главенствует, блоки предпросмотра наследуют его
+    // (никаких жёстко прописанных направлений на блоках — иначе «живой» текст
+    // не следует за кнопкой «Направление»)
     ed.setValue('Смешанный абзац: مرحبا بالعالم\n\nو فقرة عربية بالكامل\n\n> مرحبا — цитата арабская');
     const pv = el.shadowRoot.querySelector('.md-preview-content');
-    const ps = pv.querySelectorAll('p');
-    check('RTL: смешанный абзац — ltr, арабский — rtl',
-      ps[0].getAttribute('dir') === 'ltr' && ps[1].getAttribute('dir') === 'rtl');
-    check('RTL: цитата-контейнер тоже rtl', pv.querySelector('blockquote').getAttribute('dir') === 'rtl');
-    ed.setValue('# Тест\n\n| a | b |\n|---|---|\n| x | y |\n\n- пункт\n');
-    const pv2 = el.shadowRoot.querySelector('.md-preview-content');
-    check('RTL: направление задано на заголовке, ячейках, пунктах',
-      !!pv2.querySelector('h1[dir="ltr"]') && !!pv2.querySelector('td[dir="ltr"]') &&
-      !!pv2.querySelector('th[dir="ltr"]') && !!pv2.querySelector('li[dir="ltr"]'));
-    check('RTL: направление переживает перерендер', (() => {
-      ed.setValue('ещё один абзац');
-      return el.shadowRoot.querySelector('.md-preview-content p').getAttribute('dir') === 'ltr';
-    })());
-    check('RTL: режим просмотра тоже размечен', (() => {
-      ed.setValue('просмотр');
-      ed.toggleView();
-      return el.shadowRoot.querySelector('.md-preview-content p').getAttribute('dir') === 'ltr';
-    })());
+    check('RTL: контейнер ltr, на блоках нет жёстких направлений',
+      pv.getAttribute('dir') === 'ltr' && pv.querySelectorAll('[dir]').length === 0);
+    ed.toggleDir();
+    check('RTL: переключение документа переворачивает контейнер',
+      pv.getAttribute('dir') === 'rtl');
+    check('RTL: блоки по-прежнему наследуют, без своих атрибутов',
+      pv.querySelectorAll('p[dir],blockquote[dir],li[dir],td[dir]').length === 0);
+    ed.toggleDir();
+    check('RTL: обратное переключение возвращает ltr',
+      pv.getAttribute('dir') === 'ltr' && pv.querySelectorAll('[dir]').length === 0);
+    ed.setValue('# Заголовок\n\nабзац');
+    check('RTL: перерендер не добавляет направлений на блоки',
+      pv.getAttribute('dir') === 'ltr' && pv.querySelectorAll('[dir]').length === 0);
   }
 
   /* ===== 14. Полная поддержка RTL: направление документа ===== */

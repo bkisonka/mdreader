@@ -129,11 +129,12 @@ ed.destroy();
 - **Live preview:** rendered next to the editor as a card; on narrow screens the toolbar becomes
   a horizontal strip and the floating ⇄ button toggles editor/preview.
 - **Text direction (RTL):** the "Direction" button switches the document between left-to-right
-  and right-to-left — the editor pane and the preview follow, tables and lists mirror
+  and right-to-left — the editor pane and the whole preview follow, tables and lists mirror
   themselves. The direction of a new document and of an opened file is detected from its first
-  letter; the preview detects it per paragraph. The choice is saved with the document and can
-  be set when embedding via the `dir` option or the `data-md-dir` attribute. Latin and Cyrillic
-  text are unaffected.
+  letter; the chosen direction applies to the entire preview, while mixed-script fragments
+  inside a line are handled by the Unicode bidirectional algorithm. The choice is saved with
+  the document and can be set when embedding via the `dir` option or the `data-md-dir`
+  attribute. Latin and Cyrillic text are unaffected.
 - **No hotkeys** — everything is reachable through buttons.
 
 ## Security
