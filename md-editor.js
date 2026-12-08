@@ -296,12 +296,12 @@ function isBlockStart(l){
     l.trim().startsWith('|') || /^( {4,}|\t)/.test(l) ||
     /^ {0,3}(?:- *){3,}$/.test(l) || /^ {0,3}(?:\* *){3,}$/.test(l) || /^ {0,3}(?:_ *){3,}$/.test(l);
 }
-function parseList(lines, start, refs){
+function parseList(lines, start, refs, depth){
   const first = lines[start].match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
   const baseIndent = first[1].length;
   const ordered = /\d/.test(first[2]);
   const startNum = ordered ? parseInt(first[2], 10) : 0;
-  const contentCol = baseIndent + first[2].length + first[3].length;
+  const contentCol = baseIndent + first[2].length + (first[3] || '').length;
   const items = [];
   let cur = null;
   let loose = false;
@@ -329,7 +329,7 @@ function parseList(lines, start, refs){
   }
   const html = items.map(it => {
     while (it.content.length && !it.content[it.content.length - 1].trim()) it.content.pop();
-    return '<li>' + parseBlocks(it.content, { refs, tight: !loose }) + '</li>';
+    return '<li>' + parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1 }) + '</li>';
   }).join('');
   const tag = ordered ? 'ol' : 'ul';
   const open = '<' + tag + (ordered && startNum !== 1 ? ' start="' + startNum + '"' : '') + '>';
@@ -339,6 +339,9 @@ function parseBlocks(lines, opts){
   opts = opts || {};
   const refs = opts.refs || {};
   const tight = !!opts.tight;
+  // Потолок глубины рекурсии (цитаты/списки): за пределами блоки рендерятся
+  // как плоский текст — защищает стек от вложенности в тысячи уровней
+  const depth = opts.depth || 0;
   let html = '';
   let i = 0;
   while (i < lines.length) {
@@ -380,7 +383,7 @@ function parseBlocks(lines, opts){
     }
 
     // цитата (с ленивым продолжением абзаца)
-    if (/^ {0,3}>/.test(line)) {
+    if (depth < 50 && /^ {0,3}>/.test(line)) {
       const buf = [];
       while (i < lines.length) {
         if (/^ {0,3}>/.test(lines[i])) { buf.push(lines[i].replace(/^ {0,3}> ?/, '')); i++; continue; }
@@ -389,7 +392,7 @@ function parseBlocks(lines, opts){
         }
         break;
       }
-      html += '<blockquote>' + parseBlocks(buf, { refs, tight: false }) + '</blockquote>';
+      html += '<blockquote>' + parseBlocks(buf, { refs, tight: false, depth: depth + 1 }) + '</blockquote>';
       continue;
     }
 
@@ -408,8 +411,8 @@ function parseBlocks(lines, opts){
     }
 
     // список (многоабзацные пункты, ленивое продолжение, вложенность через рекурсию)
-    if (/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+|$)/.test(line)) {
-      const res = parseList(lines, i, refs);
+    if (depth < 50 && /^(\s*)([-*+]|\d{1,9}[.)])([ \t]+|$)/.test(line)) {
+      const res = parseList(lines, i, refs, depth);
       html += res.html; i = res.next; continue;
     }
 

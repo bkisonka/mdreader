@@ -505,6 +505,34 @@ async function main() {
     check('UTS55: textarea сохраняет собственный цвет текста в ltr', !sh.querySelector('.md-editor-container').classList.contains('md-bidi-editor'));
   }
 
+  /* ===== 20. Глубокая вложенность: капа рекурсии (аудит v3) ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    // 20k уровней цитат в одной строке: капа 50 -> 50 blockquote, хвост плоским текстом
+    ed.setValue('> '.repeat(20000) + 'глубокая цитата');
+    const quotes = el.shadowRoot.querySelectorAll('.md-preview-content blockquote').length;
+    check('глубина: 20k цитат не роняют вкладку и ограничены капой', quotes === 50);
+    // многострочный глубокий список (глубина выборки 800 > капы 50)
+    const deepList = Array.from({ length: 800 }, (_, i) => ' '.repeat(i) + '- уровень ' + i).join('\n');
+    let listOk = true;
+    try { ed.setValue(deepList); } catch (e) { listOk = false; }
+    const uls = el.shadowRoot.querySelectorAll('.md-preview-content ul').length;
+    check('глубина: 800 уровней списка без исключений, ul ограничен капой', listOk && uls === 50);
+    // фуз-выборка: детерминированные случайные строки не ломают парсер
+    let seed = 42;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const alphabet = ['#', '|', '*', '_', '~', '`', '[', ']', '(', ')', ' ', '\n', 'a', '1', '.', '-', '>', '\\', '<'];
+    let fuzzOk = true;
+    for (let c = 0; c < 300 && fuzzOk; c++) {
+      let s = '';
+      const len = 1 + Math.floor(rnd() * 120);
+      for (let k = 0; k < len; k++) s += alphabet[Math.floor(rnd() * alphabet.length)];
+      try { ed.setValue(s); } catch (e) { fuzzOk = false; }
+    }
+    check('фуз: 300 детерминированных случайных строк без исключений', fuzzOk);
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

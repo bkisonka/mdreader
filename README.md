@@ -188,6 +188,8 @@ auto-initialization, and the distribution page itself.
   editor keeps working.
 - Files larger than 10 MB open with a warning: reading and parsing that much text may occupy
   the tab for a while.
+- Quote and list nesting is capped at 50 levels — anything deeper renders as flat text; this
+  protects the tab from exceptions and hangs on pathological markup.
 
 ## License
 
