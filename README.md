@@ -142,6 +142,13 @@ The preview is produced by a built-in Markdown parser and passed through
 
 Raw HTML inside Markdown either passes the whitelist or is rendered as escaped text.
 
+## Memory footprint
+
+Measured on the live demo page in a Chromium-based browser: an empty editor and a typical
+10 KB document occupy **5–7 MB** of page memory, and the counter returns to its baseline after
+a document is deleted — nothing accumulates. Details and the full methodology are in the
+[test report](docs/memory-report.md) (in Russian).
+
 ## Development
 
 ```bash
