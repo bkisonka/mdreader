@@ -488,7 +488,9 @@ function lint(text){
     if (hm) issues.push({ line: ln, type: 'error', msg: 'Нет пробела после #', fix: true });
     const bad = l.match(/\[([^\]]+)\]\(([^)\s]*)\)/g);
     if (bad) bad.forEach(b => {
-      const url = b.slice(b.indexOf('(') + 1, -1);
+      let url = b.slice(b.indexOf('(') + 1, -1);
+      // угловая форма <…> валидна: скобки и пустой адрес не делают ссылку битой
+      if (url.startsWith('<') && url.endsWith('>')) url = url.slice(1, -1);
       if (url && !safeHref(url)) issues.push({ line: ln, type: 'error', msg: 'Небезопасная или битая ссылка: ' + url, fix: false });
     });
   });

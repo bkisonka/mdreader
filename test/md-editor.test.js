@@ -581,6 +581,11 @@ async function main() {
       const a = el.shadowRoot.querySelector('.md-preview-content a');
       return !!a && a.getAttribute('href') === '/url?param';
     })());
+    ed.setValue('[link](<>) и [link](</url?param>) и [bad](javascript:x)');
+    check('линтер: угловые адреса не флагуются, javascript: — флагуется', (() => {
+      const msgs = Array.from(el.shadowRoot.querySelectorAll('.md-lint-msg')).map(m => m.textContent);
+      return msgs.length === 1 && msgs[0].includes('javascript:x');
+    })());
   }
 
   /* ===== Итог ===== */
