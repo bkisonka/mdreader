@@ -725,7 +725,7 @@ function paraOpenAfter(l){
     return true;
   }
 }
-function parseList(lines, start, refs, depth, collect){
+function parseList(lines, start, refs, depth, collect, ctx){
   const firstEx = expandTabs(lines[start]);
   const first = firstEx.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
   const baseIndent = first[1].length;
@@ -759,6 +759,7 @@ function parseList(lines, start, refs, depth, collect){
       if (!cur) break;
       if (cur.blankStart) { cur = null; gapBlank = true; paraOpen = false; i++; continue; }
       cur.content.push('');
+      cur.origin.push(ctx ? ctx.origin[i] : -1);
       cur.kinds.push(openFence ? 'f' : deepBlock ? 'd' : 'b');
       gapBlank = true;
       paraOpen = false;
@@ -770,6 +771,7 @@ function parseList(lines, start, refs, depth, collect){
     if (cur && indent >= cur.col) {
       const inner = ex.slice(cur.col);
       cur.content.push(inner);
+      cur.origin.push(ctx ? ctx.origin[i] : -1);
       cur.kinds.push('t');
       if (openFence) { if (closesFence(inner, openFence)) { openFence = null; deepBlock = false; } }
       else if (fenceAt(inner)) { deepBlock = true; openFence = fenceAt(inner); }
@@ -797,7 +799,7 @@ function parseList(lines, start, refs, depth, collect){
       const afterM = (m[3] || '').length - (m[4] || '').length;
       const col = blankItem ? indent + m[2].length + 1
         : indent + m[2].length + (afterM > 4 ? 1 : afterM);
-      cur = { content: [ex.slice(col)], kinds: ['t'], blankStart: blankItem, col };
+      cur = { content: [ex.slice(col)], origin: [ctx ? ctx.origin[i] : -1], kinds: ['t'], blankStart: blankItem, col };
       paraOpen = paraOpenAfter(cur.content[0]);
       if (fenceAt(cur.content[0])) { deepBlock = true; openFence = fenceAt(cur.content[0]); }
       else deepBlock = isListMarkerLine(cur.content[0]);
@@ -807,7 +809,9 @@ function parseList(lines, start, refs, depth, collect){
     // ленивое продолжение: строка-маркер на уровне списка ленивой быть не может —
     // она либо продолжает список, либо разрывает его (напр. «3)» после «2.»)
     if (cur && paraOpen && !(m && indent <= 3) && !interruptsParagraph(ex, nextEx())) {
-      cur.content.push(ex.charCodeAt(0) === 0 ? ex : LAZY_MARK + ex); cur.kinds.push('t'); i++; continue;
+      cur.content.push(ex.charCodeAt(0) === 0 ? ex : LAZY_MARK + ex);
+      cur.origin.push(ctx ? ctx.origin[i] : -1);
+      cur.kinds.push('t'); i++; continue;
     }
     break;
   }
@@ -825,8 +829,9 @@ function parseList(lines, start, refs, depth, collect){
     }
   }
   const inner = items.map(it => {
-    while (it.content.length && !it.content[it.content.length - 1].trim()) it.content.pop();
-    const body = collect ? '' : parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1, collect });
+    while (it.content.length && !it.content[it.content.length - 1].trim()) { it.content.pop(); it.origin.pop(); }
+    const itemCtx = ctx ? { origin: it.origin, fenced: ctx.fenced, unclosedArr: ctx.unclosedArr } : null;
+    const body = collect ? '' : parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1, collect, ctx: itemCtx });
     // содержимое-блок (а не tight-абзац) печатается с новой строки после <li>
     const blockFirst = /^<(?:ul|ol|blockquote|pre|hr|table|h[1-6]|p)[\s>]/.test(body);
     const openLi = (loose || blockFirst) && body ? '<li>\n' : '<li>';
@@ -854,10 +859,20 @@ function parseBlocks(lines, opts){
     const f = fenceAt(line);
     if (f) {
       const fenceIndent = line.match(/^ */)[0].length;
+      const openIdx = i;
       const buf = []; i++;
       while (i < lines.length && !closesFence(expandTabs(lines[i]), f)) { buf.push(lines[i]); i++; }
       const unclosed = i >= lines.length;
+      const closeIdx = unclosed ? -1 : i;
       if (i < lines.length) i++;
+      // маска «строки внутри забора» для линтера: открыватель, содержимое, закрыватель
+      if (opts.ctx) {
+        const { origin, fenced, unclosedArr } = opts.ctx;
+        for (let k = openIdx; k < i; k++) {
+          if (origin[k] >= 0) fenced[origin[k]] = true;
+        }
+        if (unclosed) unclosedArr.push(openIdx);
+      }
       if (collect) continue;
       // у незакрытого фенса хвостовые пустые строки не входят в содержимое;
       // содержимое теряет отступ до уровня открывающего забора
@@ -877,12 +892,19 @@ function parseBlocks(lines, opts){
 
     // блок кода с отступом (4+ пробела после раскрытия табов)
     if (/^ {4,}/.test(line)) {
+      const codeStart = i;
       const buf = [];
       while (i < lines.length) {
         const ex = expandTabs(lines[i]);
         if (/^ {4}/.test(ex)) { buf.push(ex.slice(4)); i++; continue; }
         if (!ex.trim()) { buf.push(''); i++; continue; }
         break;
+      }
+      // строки кода с отступом — тоже «код» для линтера
+      if (opts.ctx) {
+        for (let k = codeStart; k < i; k++) {
+          if (opts.ctx.origin[k] >= 0) opts.ctx.fenced[opts.ctx.origin[k]] = true;
+        }
       }
       while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
       frags.push('<pre><code>' + escText(buf.join('\n') + (buf.length ? '\n' : '')) + '</code></pre>\n');
@@ -911,6 +933,7 @@ function parseBlocks(lines, opts){
     // цитата (с ленивым продолжением абзаца)
     if (depth < 50 && /^ {0,3}>/.test(line)) {
       const buf = [];
+      const bufOrigin = opts.ctx ? [] : null;
       let paraOpen = false;
       let nextExCache = null;
       const nextEx = () => {
@@ -922,18 +945,22 @@ function parseBlocks(lines, opts){
         if (/^ {0,3}>/.test(ex)) {
           const inner = ex.replace(/^ {0,3}> ?/, '');
           buf.push(inner);
+          if (bufOrigin) bufOrigin.push(opts.ctx.origin[i]);
           paraOpen = paraOpenAfter(inner);
           nextExCache = null;
           i++; continue;
         }
         if (ex.trim() && paraOpen && !interruptsParagraph(ex, nextEx())) {
-          buf.push(ex.charCodeAt(0) === 0 ? ex : LAZY_MARK + ex); i++; continue;
+          buf.push(ex.charCodeAt(0) === 0 ? ex : LAZY_MARK + ex);
+          if (bufOrigin) bufOrigin.push(opts.ctx.origin[i]);
+          i++; continue;
         }
         break;
       }
       // в режиме сбора цитата разбирается (определения ссылок внутри цитат
       // регистрируются глобально), но не рендерится
-      const innerHtml = parseBlocks(buf, { refs, tight: false, depth: depth + 1, collect });
+      const quoteCtx = bufOrigin ? { origin: bufOrigin, fenced: opts.ctx.fenced, unclosedArr: opts.ctx.unclosedArr } : null;
+      const innerHtml = parseBlocks(buf, { refs, tight: false, depth: depth + 1, collect, ctx: quoteCtx });
       frags.push(collect ? '' : '<blockquote>\n' + innerHtml + '</blockquote>\n');
       continue;
     }
@@ -957,7 +984,7 @@ function parseBlocks(lines, opts){
 
     // список (многоабзацные пункты, ленивое продолжение, вложенность через рекурсию)
     if (depth < 50 && /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/.test(line)) {
-      const res = parseList(lines, i, refs, depth, opts.collect);
+      const res = parseList(lines, i, refs, depth, opts.collect, opts.ctx);
       frags.push(res.html); i = res.next; continue;
     }
 
@@ -1011,6 +1038,10 @@ function parseBlocks(lines, opts){
   }
   return out;
 }
+// Маска заборов последнего разбора: updatePreview вызывает lint сразу после
+// parseMarkdown на том же тексте, поэтому «строки внутри кода» линтер определяет
+// теми же правилами, что и рендер: контейнеры, символ/длина закрывателя, info
+let lastFenceInfo = null;
 function parseMarkdown(text){
   // NUL заменяется на U+FFFD (правило безопасности спеки); \x00 внутри —
   // служебный маркер ленивых строк (LAZY_MARK)
@@ -1020,29 +1051,46 @@ function parseMarkdown(text){
   expandTabsCache = new Map();
   const refs = {};
   parseBlocks(lines, { refs, collect: true, tight: false });
-  const html = parseBlocks(lines, { refs, tight: false });
+  // контекст маски заборов для линтера: параллельный массив исходных индексов
+  const lintCtx = { origin: lines.map((_, k) => k), fenced: new Array(lines.length).fill(false), unclosedArr: [] };
+  const html = parseBlocks(lines, { refs, tight: false, ctx: lintCtx });
   expandTabsCache = null;
+  lastFenceInfo = { fenced: lintCtx.fenced, unclosed: lintCtx.unclosedArr.length > 0 };
   return html;
 }
 
 /* ===== Линтер ===== */
-function lint(text){
+function lint(text, info){
   const issues = [];
   const lines = text.split('\n');
-  let inFence = false;
-  // Состояние «строка вне блока кода» считается на первом проходе — иначе
-  // повторный скан с нуля для каждой строки-пайпа давал O(n^2) на каждый ввод
-  const outsideFence = [];
+  // какие строки — внутри забора кода: из парсера, при его отсутствии — линейный скан
+  let fenced, unclosedFence;
+  if (info && info.fenced && info.fenced.length === lines.length) {
+    fenced = info.fenced;
+    unclosedFence = !!info.unclosed;
+  } else {
+    fenced = new Array(lines.length).fill(false);
+    let inFence = null;
+    lines.forEach((l, idx) => {
+      const bare = l.replace(/^(\s*> ?)+/, '');
+      if (inFence) {
+        fenced[idx] = true;
+        const m = bare.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (m && m[1][0] === inFence.ch && m[1].length >= inFence.len) inFence = null;
+        return;
+      }
+      const f = fenceAt(expandTabs(bare));
+      if (f) { inFence = f; fenced[idx] = true; }
+    });
+    unclosedFence = !!inFence;
+  }
   lines.forEach((l, idx) => {
     const ln = idx + 1;
-    outsideFence.push(!inFence);
-    // маркер цитаты не мешает забору кода: "> ```" — тоже граница блока
-    const bare = l.replace(/^(\s*> ?)+/, '');
-    if (/^\s*(`{3,}|~{3,})/.test(bare)) { inFence = !inFence; return; }
-    if (inFence) return;
+    if (fenced[idx]) return;
     const tw = (l.match(/[ \t]+$/) || [''])[0];
     if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)', fix: true });
-    if (((l.match(/`/g) || []).length) % 2 === 1) issues.push({ line: ln, type: 'warn', msg: 'Нечётное число обратных кавычек', fix: true });
+    // экранированные кавычки (\`) — literal по спеке, в нечётность не играют
+    if (((l.replace(/\\./g, '').match(/`/g) || []).length) % 2 === 1) issues.push({ line: ln, type: 'warn', msg: 'Нечётное число обратных кавычек', fix: true });
     // Ошибка — только решётки, за которыми сразу идёт текст (не пробел и не другая
     // решётка): исключение '#' в классе не даёт жадной регулярке откатиться до
     // одной решётки и ложно флаговать ## / ###### с пробелом
@@ -1056,9 +1104,12 @@ function lint(text){
       if (url && !safeHref(url)) issues.push({ line: ln, type: 'error', msg: 'Небезопасная или битая ссылка: ' + url, fix: false });
     });
   });
-  if (inFence) issues.push({ line: lines.length, type: 'error', msg: 'Незакрытый блок кода', fix: true });
+  if (unclosedFence) issues.push({ line: lines.length, type: 'error', msg: 'Незакрытый блок кода', fix: true });
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim().startsWith('|') && i + 1 < lines.length && isTableSep(lines[i+1]) && outsideFence[i]) {
+    if (fenced[i]) continue;
+    // детект таблицы как в парсере: заголовок содержит «|», разделитель той же длины
+    if (lines[i].indexOf('|') !== -1 && i + 1 < lines.length && isTableSep(lines[i + 1]) &&
+        splitCells(lines[i]).length === splitCells(lines[i + 1]).length) {
       const cols = splitCells(lines[i]).length;
       let j = i + 2;
       while (j < lines.length && lines[j].trim() && lines[j].indexOf('|') !== -1) {
@@ -1430,8 +1481,8 @@ class MdEditor {
     const t = this._activeTab();
     if (!t) return;
     t.text = this.editor.value;
-    this._renderPreview(t.text);
-    this._renderLinter(lint(t.text));
+    this._renderPreview(t.text); // parseMarkdown обновляет lastFenceInfo для lint
+    this._renderLinter(lint(t.text, lastFenceInfo));
     this.renderTabs();
     this.syncMirror();
     this._emit('change', t.text);
@@ -1476,10 +1527,19 @@ class MdEditor {
     if (!cur) return;
     const lines = cur.text.split('\n');
     let fixes = 0, inFence = false;
+    // Открыватель забора: закрывающая строка повторяет его префикс — отступ и
+    // маркеры цитат определяют контейнер, тот же символ и длина закрывают именно
+    // его. Дописать «```» без префикса — открыть новый забор на верхнем уровне.
+    let fenceCloser = '```';
     for (let i = 0; i < lines.length; i++) {
       const l0 = lines[i];
       // как и в линтере: забор внутри цитаты ("> ```") — тоже граница блока
-      if (/^\s*(`{3,}|~{3,})/.test(l0.replace(/^(\s*> ?)+/, ''))) { inFence = !inFence; continue; }
+      if (/^\s*(`{3,}|~{3,})/.test(l0.replace(/^(\s*> ?)+/, ''))) {
+        const open = /^(\s*(?:> ?)*)(`{3,}|~{3,})/.exec(l0);
+        if (!inFence && open) fenceCloser = open[1] + open[2];
+        inFence = !inFence;
+        continue;
+      }
       if (inFence) continue;
       let l = l0, changed = false;
       // пробел вставляется после всей серии решёток — уровень заголовка сохраняется
@@ -1492,7 +1552,15 @@ class MdEditor {
       }
       if (changed) { lines[i] = l; fixes++; }
     }
-    if (inFence) { lines.push('```'); fixes++; }
+    if (inFence) {
+      // завершающий \n даёт пустой последний элемент — закрыватель ставим сразу
+      // после содержимого, сохраняя исходный хвостовой перевод строки
+      let trailingNl = false;
+      if (lines.length > 1 && lines[lines.length - 1] === '') { lines.pop(); trailingNl = true; }
+      lines.push(fenceCloser);
+      if (trailingNl) lines.push('');
+      fixes++;
+    }
     if (fixes) {
       this._activeTab().text = lines.join('\n');
       this.editor.value = this._activeTab().text;

@@ -133,6 +133,58 @@ async function main() {
     el.shadowRoot.querySelector('.md-lint-fixbar button').click();
     check('линтер: фенс закрыт автофиксом', ed.getValue() === '```js\nvar x;\n```');
 
+    // регрессия (пользовательский сценарий): незакрытый забор внутри пункта
+    // списка — закрыватель наследует префикс открывателя; «```» без отступа
+    // открывал бы новый забор верхнего уровня вместо закрытия
+    ed.setValue('-  one.\n-  two.\n    ```\n    aaa\n');
+    check('линтер: незакрытый забор в пункте списка найден (строка 5)', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1 &&
+      el.shadowRoot.querySelector('.md-lint-line').textContent === 'строка 5');
+    el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+    check('автофикс: закрыватель наследует отступ открывателя',
+      ed.getValue() === '-  one.\n-  two.\n    ```\n    aaa\n    ```\n');
+    check('автофикс: замечаний больше нет', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+    check('автофикс: забор закрыт внутри пункта, а не переоткрыт',
+      (() => { const p2 = el.shadowRoot.querySelector('.md-preview-content');
+        return !!p2.querySelector('li pre code') && p2.querySelectorAll('pre').length === 1; })());
+    // то же внутри цитаты: закрыватель наследует маркеры цитаты
+    ed.setValue('> ```\n> aaa\n');
+    el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+    check('автофикс: закрыватель в цитате наследует маркеры цитаты',
+      ed.getValue() === '> ```\n> aaa\n> ```\n');
+    // тильда-забор закрывается тем же символом
+    ed.setValue('~~~\naaa');
+    el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+    check('автофикс: тильда-забор закрывается тильдами', ed.getValue() === '~~~\naaa\n~~~');
+
+    /* --- сверка линтера со спекой: границы заборов — по правилам парсера --- */
+    // код с отступом на верхнем уровне: «    ```» это код, а не забор — ложного
+    // «незакрытого блока» быть не должно
+    ed.setValue('    ```\n    aaa\n');
+    check('линтер: забор с отступом 4 на верхнем уровне — блок кода, не забор',
+      el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+    // закрыватель с info-строкой забор не закрывает (спека): незакрытый остаётся ошибкой
+    ed.setValue('```\naaa\n``` js\nbbb\n');
+    check('линтер: «``` js» не закрывает забор', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1);
+    // закрыватель короче открывателя не закрывает (спека)
+    ed.setValue('`````\naaa\n```\n');
+    check('линтер: «```» не закрывает «`````»', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1);
+    // закрыватель другого символа не закрывает (спека)
+    ed.setValue('```\naaa\n~~~\n');
+    check('линтер: «~~~» не закрывает «```»', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1);
+    // граница забора внутри пункта списка в цитате тоже распознаётся
+    ed.setValue('> - пункт\n>   ```\n>   aaa\n');
+    check('линтер: забор в пункте внутри цитаты не даёт ложных замечаний',
+      el.shadowRoot.querySelectorAll('.md-lint-item').length === 1); // только «незакрытый»
+    // проверки не срабатывают внутри настоящего кода
+    ed.setValue('```\n#Без пробела\n[x](javascript:1)  \nнечётная `\n```\n');
+    check('линтер: проверки молчат внутри кода', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+    // экранированная кавычка — literal по спеке, нечётности не создаёт
+    ed.setValue('использую \\` экранирование\n');
+    check('линтер: экранированная кавычка не флагуется', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+    // детект таблицы как в парсере: заголовок без ведущего пайпа тоже проверяется
+    ed.setValue('a | b\n- | -\n| только одна |\n');
+    check('линтер: таблица без ведущего пайпа проверяется', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1);
+
     ed.setValue('| a | b |\n|---|---|\n| только одна |\n');
     check('линтер: таблица с другой колонкой', el.shadowRoot.querySelectorAll('.md-lint-item').length === 1);
   }
