@@ -1,5 +1,6 @@
 /*!
  * md-editor.js — самодостаточный модуль Markdown-редактора (custom element <md-editor>).
+ * Версия: 1.1.0 — парсер сверен с CommonMark 0.31.2 (см. test/commonmark-spec.json).
  *
  * Подключение редактора в чужой странице — два шага:
  *   <div id="box" data-md-script="/path/to/md-editor.js" data-md-file="note.md"></div>

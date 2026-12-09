@@ -17,6 +17,8 @@
   .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: #2563eb; color: #fff; display: flex; align-items: center; justify-content: center; font-family: ui-monospace,Menlo,monospace; font-size: 13px; font-weight: 700; user-select: none; }
   .brand-sub { color: #64748b; font-weight: 400; font-size: 13px; }
   .stat { font-size: 12.5px; color: #64748b; font-variant-numeric: tabular-nums; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 999px; padding: 4px 12px; white-space: nowrap; }
+  .badge { font-size: 12.5px; font-weight: 500; color: #1d4ed8; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 999px; padding: 4px 12px; text-decoration: none; white-space: nowrap; transition: background .12s ease; }
+  .badge:hover, .badge:focus-visible { background: #dbeafe; }
 
   main { flex: 1; min-height: 0; display: flex; padding: 16px 20px 20px; }
   #editor { flex: 1; min-width: 0; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; box-shadow: 0 1px 2px rgba(15,23,42,.05), 0 12px 32px -16px rgba(15,23,42,.10); overflow: hidden; }
@@ -32,7 +34,10 @@
 
 <header class="topbar">
   <div class="brand"><span class="brand-mark">M</span> md-editor <span class="brand-sub">Markdown-редактор</span></div>
-  <div class="stat" id="stat">—</div>
+  <div style="display: flex; align-items: center; gap: 8px;">
+    <a class="badge" href="https://spec.commonmark.org/0.31.2/" target="_blank" rel="noopener" title="Парсер сверен официальным набором примеров спецификации">CommonMark 0.31.2</a>
+    <div class="stat" id="stat">—</div>
+  </div>
 </header>
 
 <main>
@@ -47,8 +52,44 @@
     if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return few;
     return many;
   };
+  const DEMO_DOC = [
+    '# Markdown-редактор без зависимостей',
+    '',
+    'Один файл и парсер, сверенный с официальной спецификацией',
+    '[CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) — все 652 примера.',
+    '',
+    '## Что понимается «из коробки»',
+    '',
+    '**Жирный**, *курсив*, ***сочетания***, ~~зачёркнутый~~ и `код`; ссылки —',
+    'в том числе относительные: [README.md](README.md), автоссылки',
+    '<https://github.com/bkisonka/mdreader> и entities: © — «ёлки»…',
+    '',
+    '1. Нумерованные списки',
+    '2. С отступами',
+    '   - и вложенными',
+    '   - пунктами',
+    '',
+    'a | b',
+    '- | -',
+    'таблицы | работают',
+    '',
+    '> Цитаты — с ленивым продолжением,',
+    'оно тоже на месте.',
+    '',
+    '```',
+    'код с <экранированием> — &copy; остаётся текстом',
+    '```',
+    '',
+    '    отступ в четыре пробела — тоже код',
+    '',
+    'А это setext-заголовок',
+    '-----------------------',
+    '',
+    'Попробуйте сломать забор кода выше — линтер подскажет и починит.',
+  ].join('\n');
   document.getElementById('editor').addEventListener('md-ready', (e) => {
     const ed = e.detail.editor;
+    if (!ed.getValue().trim()) ed.setValue(DEMO_DOC); // демо — только если нечего восстанавливать
     const el = document.getElementById('stat');
     const update = (text) => {
       const chars = text.length;
