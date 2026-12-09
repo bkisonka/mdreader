@@ -554,6 +554,35 @@ async function main() {
       !!el.shadowRoot.querySelector('.md-preview-content h2') && !!el.shadowRoot.querySelector('.md-preview-content h6'));
   }
 
+  /* ===== 22. Забор кода в цитате и пустой угловой адрес ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    // "> ```" — граница блока кода: линтер не считает кавычки и не портит автофиксом
+    ed.setValue('> ```\n> int main()\n> ```');
+    check('линтер: кавычки забора в цитате не флагуются', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+    check('линтер: код внутри цитаты отрендерен', !!el.shadowRoot.querySelector('.md-preview-content blockquote pre code'));
+    if (el.shadowRoot.querySelector('.md-lint-fixbar button')) el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+    check('автофикс: не добавляет лишнюю кавычку в забор цитаты', ed.getValue() === '> ```\n> int main()\n> ```');
+    check('автофикс: нечётную кавычку вне цитаты по-прежнему закрывает', (() => {
+      ed.setValue('незакрытый `код');
+      const had = el.shadowRoot.querySelectorAll('.md-lint-item').length === 1;
+      if (el.shadowRoot.querySelector('.md-lint-fixbar button')) el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+      return had && ed.getValue() === 'незакрытый `код`';
+    })());
+    // пустой и относительный угловой адрес
+    ed.setValue('[link](<>)');
+    check('CM: [link](<>) — ссылка с пустым адресом', (() => {
+      const a = el.shadowRoot.querySelector('.md-preview-content a');
+      return !!a && a.getAttribute('href') === '';
+    })());
+    ed.setValue('[link](</url?param>)');
+    check('CM: [link](</url?param>) — относительный адрес', (() => {
+      const a = el.shadowRoot.querySelector('.md-preview-content a');
+      return !!a && a.getAttribute('href') === '/url?param';
+    })());
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

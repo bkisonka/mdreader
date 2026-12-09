@@ -246,7 +246,8 @@ function parseLinkAt(raw, i, refs, depth){
     dest = def.url; title = def.title;
     end = labelEnd + 1;
   }
-  if (dest === null || !safeHref(dest)) return null;
+  // пустой адрес <> валиден по CommonMark (ссылка на текущую страницу)
+  if (dest === null || (dest !== '' && !safeHref(dest))) return null;
   const t = title ? ' title="' + encAttr(title) + '"' : '';
   if (isImage) return { html: '<img src="' + encAttr(dest) + '" alt="' + encAttr(label) + '"' + t + ' loading="lazy">', end };
   return { html: '<a href="' + encAttr(dest) + '" target="_blank" rel="noopener"' + t + '>' + renderInline(label, refs, depth + 1) + '</a>', end };
@@ -473,7 +474,9 @@ function lint(text){
   lines.forEach((l, idx) => {
     const ln = idx + 1;
     outsideFence.push(!inFence);
-    if (/^\s*```/.test(l)) { inFence = !inFence; return; }
+    // маркер цитаты не мешает забору кода: "> ```" — тоже граница блока
+    const bare = l.replace(/^(\s*> ?)+/, '');
+    if (/^\s*(`{3,}|~{3,})/.test(bare)) { inFence = !inFence; return; }
     if (inFence) return;
     const tw = (l.match(/[ \t]+$/) || [''])[0];
     if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)', fix: true });
@@ -531,7 +534,9 @@ function sanitizeHTMLSafe(html){
     if (name === 'A' || name === 'IMG') {
       const attr = name === 'A' ? 'href' : 'src';
       const v = node.getAttribute(attr) || '';
-      if (!SAFE_URL_RE.test(v.replace(/[\s\u0000-\u001F]/g, ''))) node.removeAttribute(attr);
+      // пустой href у ссылки валиден (CommonMark: [link](<>)); пустой src у
+      // картинки не допускается — он приводит к повторному запросу страницы
+      if (v !== '' && !SAFE_URL_RE.test(v.replace(/[\s\u0000-\u001F]/g, ''))) node.removeAttribute(attr);
     }
     const allowed = SAFE_ATTRS[name] || [];
     Array.from(node.attributes).forEach(a => {
@@ -898,7 +903,8 @@ class MdEditor {
     let fixes = 0, inFence = false;
     for (let i = 0; i < lines.length; i++) {
       const l0 = lines[i];
-      if (/^\s*```/.test(l0)) { inFence = !inFence; continue; }
+      // как и в линтере: забор внутри цитаты ("> ```") — тоже граница блока
+      if (/^\s*(`{3,}|~{3,})/.test(l0.replace(/^(\s*> ?)+/, ''))) { inFence = !inFence; continue; }
       if (inFence) continue;
       let l = l0, changed = false;
       // пробел вставляется после всей серии решёток — уровень заголовка сохраняется
