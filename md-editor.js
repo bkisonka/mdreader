@@ -51,6 +51,9 @@ function detectDirection(text){
   if (!m) return 'ltr';
   return RTL.test(m[0]) ? 'rtl' : 'ltr';
 }
+function hasRTLChars(text){
+  return /[\u0591-\u07FF\uFB1D-\uFDFF\uFE70-\uFEFC]/.test(String(text));
+}
 const encAttr = v => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/'/g, '&#39;');
 const ASCII_PUNCT = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
 function isPunct(ch){ return ch !== undefined && ASCII_PUNCT.test(ch); }
@@ -581,6 +584,8 @@ const STYLE = [
 '.md-editor-container { flex:1; border-right:1px solid var(--md-border); display:flex; flex-direction:column; background:#fff; position:relative; min-width:0; }',
 '.md-editor { width:100%; height:100%; border:none; outline:none; resize:none; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; color:var(--md-text); background:#fff; caret-color:var(--md-accent); }',
 '.md-editor::placeholder { color:#94a3b8; }',
+/* обёртка строго над textarea: декорирующий слой не заходит в зону линтера */
+'.md-editor-wrap { position:relative; flex:1; min-height:0; display:flex; }',
 /* UTS #55: при RTL символы разметки отображаются в изолятах (декорирующий слой
    под прозрачным textarea), чтобы нейтральные знаки не перемешивались с текстом */
 '.md-editor-mirror { position:absolute; top:0; left:0; right:0; bottom:0; overflow:hidden; pointer-events:none; user-select:none; white-space:pre-wrap; overflow-wrap:break-word; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; color:var(--md-text); visibility:hidden; z-index:0; }',
@@ -710,6 +715,8 @@ class MdEditor {
     });
 
     this.editorContainer = mk('md-editor-container');
+    // обёртка: зеркало и textarea строго в одной области, линтер — вне её
+    this.editorWrap = mk('md-editor-wrap');
     // декорирующий слой для RTL (UTS #55): разметка в изолятах, текст прозрачен
     this.mirror = mk('md-editor-mirror');
     this.mirror.setAttribute('aria-hidden', 'true');
@@ -719,7 +726,8 @@ class MdEditor {
     this.editor.spellcheck = false;
     this.linterPanel = mk('md-linter-panel');
     this.statusPill = mk('md-status-pill');
-    this.editorContainer.append(this.mirror, this.editor, this.linterPanel, this.statusPill);
+    this.editorWrap.append(this.mirror, this.editor);
+    this.editorContainer.append(this.editorWrap, this.linterPanel, this.statusPill);
 
     this.previewContainer = mk('md-preview-container');
     this.preview = mk('md-preview-content');
@@ -1062,6 +1070,7 @@ class MdEditor {
     this.editor.setAttribute('dir', dir);
     this.preview.setAttribute('dir', dir);
     this.mirror.setAttribute('dir', dir);
+    this.linterPanel.setAttribute('dir', dir);
     // UTS #55: в RTL-режиме разметка показывается в изолятах декорирующим слоем
     this.editorContainer.classList.toggle('md-bidi-editor', dir === 'rtl');
     this.btnDir.setAttribute('aria-pressed', dir === 'rtl' ? 'true' : 'false');
@@ -1117,6 +1126,9 @@ class MdEditor {
             fileName: typeof t.fileName === 'string' ? t.fileName : null,
             // старые сохранения без dir — направление определяется по тексту
             dir: (t.dir === 'rtl' || t.dir === 'ltr') ? t.dir : detectDirection(typeof t.text === 'string' ? t.text : '') }));
+        // сохранённый RTL без единого RTL-символа в тексте — зеркалит LTR-документ
+        // напрасно: сбрасываем в обычное направление (пустой текст не трогаем)
+        tabs.forEach(t => { if (t.dir === 'rtl' && t.text && !hasRTLChars(t.text)) t.dir = 'ltr'; });
         if (tabs.length) {
           this.tabs = tabs;
           const aid = typeof d.activeId === 'string' ? d.activeId : null;

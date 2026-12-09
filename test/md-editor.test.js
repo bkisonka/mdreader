@@ -588,6 +588,45 @@ async function main() {
     })());
   }
 
+  /* ===== 23. Направление: линтер следует документу, зеркало вне зоны линтера, санитизация восстановления ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const sh = el.shadowRoot;
+    const wrap = () => sh.querySelector('.md-editor-wrap');
+    // структура: зеркало и textarea внутри обёртки, линтер — вне её
+    check('структура: зеркало и textarea в одной обёртке', !!wrap() &&
+      wrap().querySelector('.md-editor-mirror') !== null && wrap().querySelector('.md-editor') !== null);
+    check('структура: панель линтера вне обёртки зеркала', wrap().querySelector('.md-linter-panel') === null &&
+      sh.querySelector('.md-linter-panel') !== null);
+    ed.setValue('проверка направления');
+    ed.toggleDir();
+    check('направление: панель линтера следует документу (rtl)', sh.querySelector('.md-linter-panel').getAttribute('dir') === 'rtl');
+    ed.toggleDir();
+    check('направление: панель линтера возвращается в ltr', sh.querySelector('.md-linter-panel').getAttribute('dir') === 'ltr');
+    // сохранённый RTL для документа без RTL-символов не зеркалит LTR-текст
+    const a = w.document.createElement('div');
+    w.document.body.appendChild(a);
+    const eda = w.MdEditor.mount(a, { storageKey: 'rtl-residue' });
+    eda.setValue('Русский документ из сохранения');
+    eda.toggleDir();
+    const b = w.document.createElement('div');
+    w.document.body.appendChild(b);
+    w.MdEditor.mount(b, { storageKey: 'rtl-residue' });
+    check('восстановление: сохранённый rtl без RTL-символов сбрасывается в ltr',
+      b.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'ltr');
+    const c = w.document.createElement('div');
+    w.document.body.appendChild(c);
+    const edc = w.MdEditor.mount(c, { storageKey: 'rtl-arabic' });
+    edc.setValue('مرحبا بالعالم');
+    edc.toggleDir();
+    const d = w.document.createElement('div');
+    w.document.body.appendChild(d);
+    w.MdEditor.mount(d, { storageKey: 'rtl-arabic' });
+    check('восстановление: rtl с арабским текстом сохраняется',
+      d.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));
