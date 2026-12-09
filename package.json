@@ -4,7 +4,8 @@
   "private": true,
   "description": "Однофайловый Markdown-редактор (Web Component) без зависимостей",
   "scripts": {
-    "test": "node test/md-editor.test.js"
+    "test": "node test/md-editor.test.js",
+    "spec:fetch": "node test/update-spec.js"
   },
   "devDependencies": {
     "jsdom": "^29.1.1"

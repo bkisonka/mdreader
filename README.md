@@ -152,9 +152,10 @@ The preview is produced by a built-in Markdown parser and passed through
 - only safe tags are allowed (`p`, `h1–h6`, `a`, `img`, `code`, `pre`, lists, tables, etc.);
 - only harmless attributes survive (`href`, `src`, `alt`, `title`, …);
 - **all inline handlers (`onclick`, `onerror`, …) are stripped**;
-- links and images are protocol-checked: `http(s)`, `mailto:`, `tel:`, `#` and relative URLs
-  are allowed; `javascript:` and friends are neutralized (including control-character tricks
-  like `java\tscript:`);
+- links and images are scheme-checked: relative URLs without a scheme are valid
+  (CommonMark: `[text](note.md)` is a link), any scheme passes except a denied list
+  (`javascript:`, `vbscript:`, `data:`, `file:` and a few others); neutralization covers
+  control-character tricks (`java\tscript:`) and entity obfuscation (`java&#115;cript:`);
 - `<script>`, `<iframe>` and similar are removed entirely.
 
 Raw HTML inside Markdown either passes the whitelist or is rendered as escaped text.
@@ -174,16 +175,21 @@ npm test
 ```
 
 Smoke tests run on jsdom: parser, sanitizer, linter, tabs/persistence, events,
-auto-initialization, and the distribution page itself.
+auto-initialization, and the distribution page itself. They include the official
+CommonMark 0.31.2 example suite (`test/commonmark-spec.json`, 652 examples): the parser
+passes 573 of 573 outside the documented exclusions — `npm run spec:fetch` refreshes
+the suite from spec.txt.
 
 ## Limitations
 
-- The parser implements CommonMark plus GFM tables and strikethrough: ATX and setext
+- The parser conforms to CommonMark [0.31.2](https://spec.commonmark.org/0.31.2/)
+  (verified by the spec suite in the tests) plus GFM tables and strikethrough: ATX and setext
   headings, emphasis (delimiter-flanking rules, including intraword `_`), backslash escapes,
-  code spans, code blocks (fenced and indented), quotes with lazy continuation, lists with
-  multi-paragraph items, links (inline with titles, reference definitions, shortcut),
-  autolinks, soft and hard line breaks. Not supported: footnotes, task lists, LaTeX;
-  raw HTML is deliberately escaped (see "Security").
+  entities (full numeric set, a curated named set), code spans, code blocks (fenced and
+  indented), quotes with lazy continuation, lists with multi-paragraph items, links (inline
+  with titles, multi-line reference definitions, shortcut), autolinks, soft and hard line
+  breaks, tab expansion to tab stops. The only deliberate spec deviation: raw HTML is
+  escaped as text (see "Security"); footnotes, task lists and LaTeX are not supported.
 - `localStorage` is unavailable in some private modes; tab autosave silently disables and the
   editor keeps working.
 - Files larger than 10 MB open with a warning: reading and parsing that much text may occupy

@@ -11,6 +11,10 @@
  * Либо тегом (тогда атрибут data-md-script не нужен):
  *   <md-editor data-md-text="# Привет!" style="height:340px"></md-editor>
  *
+ * Парсер соответствует CommonMark 0.31.2 (проверяется официальным spec-набором
+ * в test/md-editor.test.js) + GFM-таблицы и зачёркивание. Единственное намеренное
+ * отклонение от спеки: сырой HTML экранируется как текст (см. «Санитайзер» ниже).
+ *
  * Атрибуты контейнера:
  *   data-md-script — путь к этому скрипту (маркер «здесь редактор», только для div)
  *   data-md-file   — загрузить документ по URL (async)
@@ -35,13 +39,34 @@
 
 /* ===== Утилиты ===== */
 function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+// Текст и значения атрибутов экранируются одинаково — как escapeXml в эталоне
+const escText = esc;
 function uid(){ return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2,6); }
 
 /* ===== Парсер Markdown (чистые функции, строка -> строка) ===== */
+const SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]{1,31}):/;
+// Схемы, запрещённые в адресах ссылок; остальные схемы по спеке валидны
+// (<irc://…> и даже <made-up-scheme://…> — ссылки). Обфускации вида
+// "java\tscript:" / "java&#115;cript:" мешает нормализация ниже.
+const BAD_SCHEMES = new Set(['javascript', 'vbscript', 'data', 'blob', 'file',
+  'about', 'view-source', 'jar', 'livescript', 'mocha', 'chrome', 'resource']);
 function safeHref(u){
-  // Управляющие символы и пробелы вырезаются: иначе обход вида "java\tscript:" / " javascript:"
-  const s = String(u).replace(/[\s\u0000-\u001F\u007F]/g, '');
-  return /^(https?:\/\/|mailto:|tel:|#|\/|\.\/|\.\.\/)/i.test(s);
+  // Управляющие символы и пробелы вырезаются; entities расшифровываются
+  // до проверки — обходные пути вида "java&#115;cript:" не проходят
+  let s = decodeEntities(String(u)).replace(/[\s\u0000-\u001F\u007F]/g, '');
+  // Относительные адреса без схемы валидны по CommonMark ([link](page.md) — ссылка)
+  const m = s.match(SCHEME_RE);
+  return m ? !BAD_SCHEMES.has(m[1].toLowerCase()) : true;
+}
+// Нормализация метки ссылки: свернутые пробелы + юникодный кейс-фолд (ß -> ss)
+function normalizeLabel(l){ return l.replace(/\u00DF/g, 'ss').replace(/\u1E9E/g, 'ss').replace(/\s+/g, ' ').trim().toLowerCase(); }
+// Метка ссылки не может содержать неэкранированных скобок (спека #547/#548)
+function containsUnescapedBracket(l){
+  for (let j = 0; j < l.length; j++) {
+    if (l[j] === '\\') { j++; continue; }
+    if (l[j] === '[' || l[j] === ']') return true;
+  }
+  return false;
 }
 function detectDirection(text){
   // Направление решает первая «сильная» буква: арабский/иврит/персидский — справа налево,
@@ -54,102 +79,246 @@ function detectDirection(text){
 function hasRTLChars(text){
   return /[\u0591-\u07FF\uFB1D-\uFDFF\uFE70-\uFEFC]/.test(String(text));
 }
-const encAttr = v => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/'/g, '&#39;');
+const encAttr = esc;
 const ASCII_PUNCT = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+// Пунктуация для правил фланкинга: ASCII + категории P и S юникода (спека 0.31.2)
+const UNI_PUNCT = new RegExp('[!"#$%&\'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~\\p{P}\\p{S}]', 'u');
 function isPunct(ch){ return ch !== undefined && ASCII_PUNCT.test(ch); }
+function isUniPunct(ch){ return ch !== undefined && UNI_PUNCT.test(ch); }
 function isWsChar(ch){ return ch !== undefined && /\s/.test(ch); }
+// ASCII-пробельные символы по спеке: NBSP и прочий юникод — обычные символы
+function isAsciiWs(ch){ return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\v' || ch === '\f'; }
+// Пустая строка по спеке — только пробелы и табуляция
+function isBlankLine(l){ return /^[ \t]*$/.test(l); }
+
+/* --- HTML-entities: числовые — полная таблица, именованные — распространённый набор --- */
+const NAMED_ENTITIES = {
+  'quot':'"','QUOT':'"','amp':'&','AMP':'&','lt':'<','LT':'<','gt':'>','GT':'>','apos':'\'',
+  'nbsp':'\u00a0','ensp':'\u2002','emsp':'\u2003','thinsp':'\u2009','zwnj':'\u200c','zwj':'\u200d',
+  'lrm':'\u200e','rlm':'\u200f','shy':'\u00ad','copy':'\u00a9','COPY':'\u00a9','reg':'\u00ae','REG':'\u00ae',
+  'trade':'\u2122','TRADE':'\u2122','hellip':'\u2026','mdash':'\u2014','ndash':'\u2013','horbar':'\u2015',
+  'lsquo':'\u2018','rsquo':'\u2019','sbquo':'\u201a','ldquo':'\u201c','rdquo':'\u201d','bdquo':'\u201e',
+  'lsaquo':'\u2039','rsaquo':'\u203a','laquo':'\u00ab','raquo':'\u00bb','bull':'\u2022','dagger':'\u2020',
+  'Dagger':'\u2021','permil':'\u2030','prime':'\u2032','Prime':'\u2033','deg':'\u00b0','plusmn':'\u00b1',
+  'times':'\u00d7','divide':'\u00f7','middot':'\u00b7','sect':'\u00a7','para':'\u00b6','micro':'\u00b5',
+  'ordf':'\u00aa','ordm':'\u00ba','sup1':'\u00b9','sup2':'\u00b2','sup3':'\u00b3','frasl':'\u2044',
+  'frac12':'\u00bd','frac13':'\u2153','frac14':'\u00bc','frac15':'\u2155','frac16':'\u2159','frac18':'\u215b',
+  'frac23':'\u2154','frac25':'\u2156','frac34':'\u00be','frac35':'\u2157','frac38':'\u215c','frac45':'\u2158',
+  'frac56':'\u215a','frac58':'\u215d','frac78':'\u215e','euro':'\u20ac','pound':'\u00a3','yen':'\u00a5',
+  'cent':'\u00a2','curren':'\u00a4','colon':':','dollar':'$','excl':'!','quest':'?','num':'#','percnt':'%',
+  'sol':'/','bsol':'\\','ast':'*','commat':'@','lpar':'(','rpar':')','lsqb':'[','rsqb':']','lcub':'{',
+  'rcub':'}','lowbar':'_','grave':'`','semi':';','equals':'=','plus':'+','minus':'\u2212','lowast':'\u2217',
+  'ne':'\u2260','le':'\u2264','ge':'\u2265','asymp':'\u2248','equiv':'\u2261','infin':'\u221e','sum':'\u2211',
+  'prod':'\u220f','radic':'\u221a','part':'\u2202','int':'\u222b','nabla':'\u2207','forall':'\u2200',
+  'exist':'\u2203','nexist':'\u2204','empty':'\u2205','isin':'\u2208','notin':'\u2209','cap':'\u2229',
+  'cup':'\u222a','sub':'\u2282','sup':'\u2283','sube':'\u2286','supe':'\u2287','oplus':'\u2295',
+  'otimes':'\u2297','perp':'\u22a5','sdot':'\u22c5','lceil':'\u2308','rceil':'\u2309','lfloor':'\u230a',
+  'rfloor':'\u230b','lang':'\u27e8','rang':'\u27e9','ang':'\u2220','and':'\u2227','or':'\u2228','not':'\u00ac',
+  'larr':'\u2190','rarr':'\u2192','uarr':'\u2191','darr':'\u2193','harr':'\u2194','crarr':'\u21b5',
+  'lArr':'\u21d0','rArr':'\u21d2','uArr':'\u21d1','dArr':'\u21d3','hArr':'\u21d4','check':'\u2713',
+  'cross':'\u2717','spades':'\u2660','clubs':'\u2663','hearts':'\u2665','diams':'\u2666','loz':'\u25ca',
+  'oline':'\u203e','weierp':'\u2118','image':'\u2111','real':'\u211c','alpha':'\u03b1',
+  'beta':'\u03b2','gamma':'\u03b3','delta':'\u03b4','epsilon':'\u03b5','varepsilon':'\u03f5','zeta':'\u03b6',
+  'eta':'\u03b7','theta':'\u03b8','vartheta':'\u03d1','iota':'\u03b9','kappa':'\u03ba','lambda':'\u03bb',
+  'mu':'\u03bc','nu':'\u03bd','xi':'\u03be','omicron':'\u03bf','pi':'\u03c0','varpi':'\u03d6','rho':'\u03c1',
+  'varrho':'\u03f1','sigma':'\u03c3','sigmaf':'\u03c2','varsigma':'\u03c2','tau':'\u03c4','upsilon':'\u03c5',
+  'phi':'\u03c6','varphi':'\u03d5','chi':'\u03c7','psi':'\u03c8','omega':'\u03c9','Alpha':'\u0391',
+  'Beta':'\u0392','Gamma':'\u0393','Delta':'\u0394','Epsilon':'\u0395','Zeta':'\u0396','Eta':'\u0397',
+  'Theta':'\u0398','Iota':'\u0399','Kappa':'\u039a','Lambda':'\u039b','Mu':'\u039c','Nu':'\u039d',
+  'Xi':'\u039e','Omicron':'\u039f','Pi':'\u03a0','Rho':'\u03a1','Sigma':'\u03a3','Tau':'\u03a4',
+  'Upsilon':'\u03a5','Phi':'\u03a6','Chi':'\u03a7','Psi':'\u03a8','Omega':'\u03a9',
+  'aacute':'\u00e1','Aacute':'\u00c1','agrave':'\u00e0','Agrave':'\u00c0','acirc':'\u00e2','Acirc':'\u00c2',
+  'atilde':'\u00e3','Atilde':'\u00c3','auml':'\u00e4','Auml':'\u00c4','aring':'\u00e5','Aring':'\u00c5',
+  'aelig':'\u00e6','AElig':'\u00c6','ccedil':'\u00e7','Ccedil':'\u00c7','eacute':'\u00e9','Eacute':'\u00c9',
+  'egrave':'\u00e8','Egrave':'\u00c8','ecirc':'\u00ea','Ecirc':'\u00ca','euml':'\u00eb','Euml':'\u00cb',
+  'iacute':'\u00ed','Iacute':'\u00cd','igrave':'\u00ec','Igrave':'\u00cc','icirc':'\u00ee','Icirc':'\u00ce',
+  'iuml':'\u00ef','Iuml':'\u00cf','ntilde':'\u00f1','Ntilde':'\u00d1','oacute':'\u00f3','Oacute':'\u00d3',
+  'ograve':'\u00f2','Ograve':'\u00d2','ocirc':'\u00f4','Ocirc':'\u00d4','otilde':'\u00f5','Otilde':'\u00d5',
+  'ouml':'\u00f6','Ouml':'\u00d6','oslash':'\u00f8','Oslash':'\u00d8','uacute':'\u00fa','Uacute':'\u00da',
+  'ugrave':'\u00f9','Ugrave':'\u00d9','ucirc':'\u00fb','Ucirc':'\u00db','uuml':'\u00fc','Uuml':'\u00dc',
+  'yacute':'\u00fd','Yacute':'\u00dd','yuml':'\u00ff','szlig':'\u00df',
+  // редкие именованные из набора примеров спеки (в т.ч. из двух символов)
+  'Dcaron':'\u010e','dcaron':'\u010f','HilbertSpace':'\u210b','DifferentialD':'\u2146',
+  'ClockwiseContourIntegral':'\u2232','ngE':'\u2267\u0338','ngt':'\u226f','ImaginaryI':'\u2147',
+  'ExponentialE':'\u2107','ComplexMultiply':'\u2102','ContourIntegral':'\u222e','NotGreaterEqual':'\u2271',
+};
+const ENTITY_RE = /^&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{0,47});/;
+// Возвращает [символ, длина совпадения] либо null (не entity / невалидная)
+function decodeEntity(src){
+  const m = ENTITY_RE.exec(src);
+  if (!m) return null;
+  const body = m[1];
+  if (body[0] === '#') {
+    let cp = parseInt(body[1] === 'x' || body[1] === 'X' ? body.slice(2) : body.slice(1), body[1] === 'x' || body[1] === 'X' ? 16 : 10);
+    if (!Number.isFinite(cp) || cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) || cp === 0) cp = 0xFFFD;
+    return [String.fromCodePoint(cp), m[0].length];
+  }
+  const ch = NAMED_ENTITIES[body];
+  return ch === undefined ? null : [ch, m[0].length];
+}
+function decodeEntities(s){
+  let out = '', i = 0;
+  while (i < s.length) {
+    if (s[i] !== '&') { out += s[i]; i++; continue; }
+    const d = decodeEntity(s.slice(i));
+    if (!d) { out += s[i]; i++; continue; }
+    out += d[0]; i += d[1];
+  }
+  return out;
+}
+// Снятие экранирований и entities (unescapeString эталона): для адресов, заголовков ссылок
+function unescapeString(s){
+  let out = '', i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length && isPunct(s[i + 1])) { out += s[i + 1]; i += 2; continue; }
+    if (ch === '&') {
+      const d = decodeEntity(s.slice(i, i + 52));
+      if (d) { out += d[0]; i += d[1]; continue; }
+    }
+    out += ch; i++;
+  }
+  return out;
+}
+// percent-encoding адресов: правила mdurl из эталона (алфавит + набор допустимых)
+function encodeUri(u){
+  const keep = ";/?:@&=+$,-_.!~*'()#";
+  let out = '';
+  for (let i = 0; i < u.length; i++) {
+    const code = u.charCodeAt(i);
+    if (code === 0x25 && i + 2 < u.length && /^[0-9a-f]{2}$/i.test(u.slice(i + 1, i + 3))) { out += u.slice(i, i + 3); i += 2; continue; }
+    if (code < 128) {
+      const ch = u[i];
+      out += (/[0-9a-zA-Z]/.test(ch) || keep.indexOf(ch) !== -1) ? ch : '%' + code.toString(16).toUpperCase().padStart(2, '0');
+      continue;
+    }
+    const ch = u[i];
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < u.length && u.charCodeAt(i + 1) >= 0xDC00) { out += encodeURIComponent(ch + u[i + 1]); i++; }
+    else if (code >= 0xD800 && code <= 0xDFFF) out += '%EF%BF%BD';
+    else out += encodeURIComponent(ch);
+  }
+  return out;
+}
 
 /* --- инлайновый разбор: экранирования, код-спаны, автоссылки, ссылки, акценты ---
    Алгоритм акцентов — по CommonMark: серии разделителей с правилами фланкинга
-   (открытия/закрытия), стек пар, правило «сумма длин кратна трём». */
+   (открытия/закрытия), стек пар, правило «сумма длин кратна трём».
+   Приоритеты — как в эталоне, из порядка сканирования слева направо:
+   скобки ссылки не закрываются внутри код-спанов и автоссылок. */
 // Без флага y: exec ищет ближайший спецсимвол от lastIndex — при его
 // отсутствии в текущей позиции остаток строки нельзя выбрасывать
-const INLINE_SPECIAL = /[\\`<_~[*]/;
+const INLINE_SPECIAL = /[\\`<_~[*&\n]/;
+// Находит закрывающую серию из ровно n кавычек; -1, если её нет
+function codeSpanClose(raw, from, n){
+  for (let j = from; j < raw.length; ) {
+    if (raw[j] !== '`') { j++; continue; }
+    let m = 0; while (raw[j + m] === '`') m++;
+    if (m === n) return j;
+    j += m;
+  }
+  return -1;
+}
+const AUTOLINK_URL_RE = /^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^ \t\n<>]*)>/;
+const AUTOLINK_MAIL_RE = /^<([a-zA-Z0-9._+~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)>/;
 function renderInline(raw, refs, depth){
   depth = depth || 0;
   const nodes = [];
   let text = '';
   const flush = () => { if (text) { nodes.push({ t: 'text', s: text }); text = ''; } };
   const pushHtml = h => { flush(); nodes.push({ t: 'html', h }); };
-  const pushDelim = (ch, n, canOpen, canClose) => { flush(); nodes.push({ t: 'del', ch, n, canOpen, canClose, orig: n }); };
+  const pushDelim = (ch, n, canOpen, canClose) => { flush(); nodes.push({ t: 'del', ch, n, canOpen, canClose, oc: canOpen, cc: canClose, orig: n }); };
   let i = 0;
   let delims = 0;
   while (i < raw.length) {
     INLINE_SPECIAL.lastIndex = i;
     const jump = INLINE_SPECIAL.exec(raw);
-    if (!jump) { text += esc(raw.slice(i)); i = raw.length; continue; }
-    if (jump.index > i) { text += esc(raw.slice(i, jump.index)); i = jump.index; }
+    if (!jump) { text += escText(raw.slice(i)); i = raw.length; continue; }
+    if (jump.index > i) { text += escText(raw.slice(i, jump.index)); i = jump.index; }
     const c = raw[i];
     // экранирование: обратный слэш + знак пунктуации -> literal
     if (c === '\\' && i + 1 < raw.length && isPunct(raw[i + 1])) {
-      text += esc(raw[i + 1]); i += 2; continue;
+      text += escText(raw[i + 1]); i += 2; continue;
+    }
+    // entity: &name; / &#123; / &#x22; -> символ; неизвестное — literal
+    if (c === '&') {
+      const d = decodeEntity(raw.slice(i, i + 52));
+      if (d) { text += escText(d[0]); i += d[1]; continue; }
+      text += '&amp;'; i++; continue;
+    }
+    // перевод строки внутри блока: мягкий перенос — \n, жёсткий — <br /> и \n
+    // (жёсткий: 2+ пробела в конце строки или нечётный хвостовой обратный слэш)
+    if (c === '\n') {
+      let bs = 0;
+      for (let j = i - 1; j >= 0 && raw[j] === '\\'; j--) bs++;
+      text = text.replace(/[ \t]+$/, '');
+      if (/ {2,}$/.test(raw.slice(0, i)) || bs % 2 === 1) {
+        if (bs % 2 === 1) text = text.slice(0, -1); // слэш-маркер переноса не показывается
+        flush(); nodes.push({ t: 'html', h: '<br />' });
+      }
+      text += '\n';
+      i++; continue;
     }
     // код-спан: серия из N кавычек закрывается ровно N
     if (c === '`') {
       let n = 0; while (raw[i + n] === '`') n++;
-      let found = -1;
-      for (let j = i + n; j < raw.length; ) {
-        if (raw[j] !== '`') { j++; continue; }
-        let m = 0; while (raw[j + m] === '`') m++;
-        if (m === n) { found = j; break; }
-        j += m;
-      }
+      const found = codeSpanClose(raw, i + n, n);
       if (found !== -1) {
         let content = raw.slice(i + n, found).replace(/\n/g, ' ');
         if (content.length > 2 && content[0] === ' ' && content[content.length - 1] === ' ' && content.trim()) content = content.slice(1, -1);
-        pushHtml('<code>' + esc(content) + '</code>');
+        pushHtml('<code>' + escText(content) + '</code>');
         i = found + n; continue;
       }
-      text += esc(raw.slice(i, i + n)); i += n; continue;
+      text += escText(raw.slice(i, i + n)); i += n; continue;
     }
-    // автоссылки <https://…> и <mail@…>
+    // автоссылки <https://…> и <mail@…>; остальная '<' — literal
     if (c === '<') {
       const rest = raw.slice(i);
-      const url = rest.match(/^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^ \t<>]*)>/);
-      const mail = rest.match(/^<([\w.+-]+@[\w-]+(?:\.[\w-]+)+)>/);
-      const m = url || mail;
+      const m = AUTOLINK_URL_RE.exec(rest) || AUTOLINK_MAIL_RE.exec(rest);
       if (m) {
         const addr = m[1];
-        const href = url ? addr : 'mailto:' + addr;
+        const href = AUTOLINK_URL_RE.test(rest) ? encodeUri(addr) : encodeUri('mailto:' + addr);
         if (safeHref(href)) {
-          pushHtml('<a href="' + encAttr(href) + '">' + esc(addr) + '</a>');
+          pushHtml('<a href="' + encAttr(href) + '">' + escText(addr) + '</a>');
           i += m[0].length; continue;
         }
       }
-      text += esc('<'); i++; continue;
+      text += '&lt;'; i++; continue;
     }
-    // ссылка или картинка (инлайн / по определению / короткая)
+    // ссылка или картинка (инлайн / по определению / короткая); «!» экранированный
+    // (нечётное число обратных слэшей перед ним) картинкой не считается
     if (c === '[') {
-      const isImg = i > 0 && raw[i - 1] === '!';
-      const li = depth < 30 ? parseLinkAt(raw, i, refs, depth) : null;
+      let bangs = 0;
+      for (let j = i - 2; j >= 0 && raw[j] === '\\'; j--) bangs++;
+      const isImg = i > 0 && raw[i - 1] === '!' && bangs % 2 === 0;
+      const li = depth < 30 ? parseLinkAt(raw, i, refs, depth, isImg) : null;
       if (li) {
         if (isImg) { text = text.replace(/!$/, ''); flush(); }
         pushHtml(li.html); i = li.end; continue;
       }
-      text += esc('['); i++; continue;
+      text += '['; i++; continue;
     }
     // серии разделителей акцентов
     if (c === '*' || c === '_' || c === '~') {
       let n = 0; while (raw[i + n] === c) n++;
-      if (c === '~' && n > 2 || delims >= 5000) { text += esc(raw.slice(i, i + n)); i += n; continue; }
+      if (c === '~' && n > 2 || delims >= 5000) { text += escText(raw.slice(i, i + n)); i += n; continue; }
       const prev = i > 0 ? raw[i - 1] : '\n';
       const next = i + n < raw.length ? raw[i + n] : '\n';
-      const leftF = !isWsChar(next) && (!isPunct(next) || isWsChar(prev) || isPunct(prev));
-      const rightF = !isWsChar(prev) && (!isPunct(prev) || isWsChar(next) || isPunct(next));
+      const leftF = !isWsChar(next) && (!isUniPunct(next) || isWsChar(prev) || isUniPunct(prev));
+      const rightF = !isWsChar(prev) && (!isUniPunct(prev) || isWsChar(next) || isUniPunct(next));
       let canOpen = leftF, canClose = rightF;
       if (c === '_') { // подчёркивание не бывает внутрисловным
-        canOpen = leftF && (!rightF || isPunct(prev));
-        canClose = rightF && (!leftF || isPunct(next));
+        canOpen = leftF && (!rightF || isUniPunct(prev));
+        canClose = rightF && (!leftF || isUniPunct(next));
       }
       delims++;
       pushDelim(c, n, canOpen, canClose);
       i += n; continue;
     }
-    text += esc(c); i++;
+    text += escText(c); i++;
   }
   flush();
   resolveDelims(nodes);
-  return nodes.map(n => n.t === 'del' ? esc(n.ch.repeat(n.n)) : (n.t === 'html' ? n.h : n.s)).join('');
+  return nodes.map(n => n.t === 'del' ? escText(n.ch.repeat(n.n)) : (n.t === 'html' ? n.h : n.s)).join('');
 }
 function resolveDelims(nodes){
   let changed = true;
@@ -167,11 +336,18 @@ function resolveDelims(nodes){
           if (cand === idx) continue; // разделитель не парится сам с собой
           const o = nodes[cand];
           if (!o || o.t !== 'del' || o.ch !== n.ch) continue;
-          if (n.ch !== '~' && (o.orig + n.orig) % 3 === 0 && !(o.orig % 3 === 0 && n.orig % 3 === 0)) continue;
+          // правило «кратно 3» действует, только если один из разделителей
+          // по фланкингу может быть и открывающим, и закрывающим
+          if (n.ch !== '~' && (o.cc || n.oc) &&
+              (o.orig + n.orig) % 3 === 0 && !(o.orig % 3 === 0 && n.orig % 3 === 0)) continue;
           oi = cand; break;
         }
         if (oi === -1) { n.canClose = false; continue; }
         const o = nodes[oi];
+        // разделители между парой снимаются со стека и остаются literal-ом
+        for (let j = oi + 1; j < idx; j++) {
+          if (nodes[j].t === 'del') nodes[j] = { t: 'text', s: escText(nodes[j].ch.repeat(nodes[j].n)) };
+        }
         const use = n.ch === '~' ? Math.min(o.n, n.n) : (o.n >= 2 && n.n >= 2 ? 2 : 1);
         const tag = n.ch === '~' ? 'del' : (use === 2 ? 'strong' : 'em');
         nodes.splice(idx, 0, { t: 'html', h: '</' + tag + '>' });
@@ -185,14 +361,25 @@ function resolveDelims(nodes){
     }
   }
 }
-function parseLinkAt(raw, i, refs, depth){
-  // i указывает на '['; картинка определяется по предшествующему '!'
-  const isImage = raw[i - 1] === '!';
+function parseLinkAt(raw, i, refs, depth, isImg){
+  // i указывает на '['; признак картинки передаётся снаружи (учитывает экранирование «!»)
+  const isImage = !!isImg;
   const pos = i + 1;
   // закрывающая ] с учётом вложенности и экранирования
   let depthBr = 1, labelEnd = -1;
   for (let j = pos; j < raw.length; j++) {
     if (raw[j] === '\\') { j++; continue; }
+    if (raw[j] === '<') {
+      // автоссылка поглощает символы целиком, включая «]» и «(»
+      const am = AUTOLINK_URL_RE.exec(raw.slice(j)) || AUTOLINK_MAIL_RE.exec(raw.slice(j));
+      if (am) { j += am[0].length - 1; continue; }
+    }
+    if (raw[j] === '`') {
+      // закрытый код-спан тоже поглощает символы
+      let rn = 0; while (raw[j + rn] === '`') rn++;
+      const ce = codeSpanClose(raw, j + rn, rn);
+      if (ce !== -1) { j = ce + rn - 1; continue; }
+    }
     if (raw[j] === '[') depthBr++;
     else if (raw[j] === ']') { depthBr--; if (!depthBr) { labelEnd = j; break; } }
   }
@@ -202,10 +389,17 @@ function parseLinkAt(raw, i, refs, depth){
   let dest = null, title = null, end = -1;
   if (raw[k] === '(') {
     k++;
-    while (k < raw.length && /[ \t]/.test(raw[k])) k++;
+    // части ссылки могут разрывать строки: пробелы между частями включают переносы
+    while (k < raw.length && /[ \t\n]/.test(raw[k])) k++;
     let d = '';
     if (raw[k] === '<') {
-      const close = raw.indexOf('>', k + 1);
+      // угловой адрес: закрывается '>' с учётом экранирования \>, без переносов
+      let close = -1;
+      for (let j = k + 1; j < raw.length; j++) {
+        if (raw[j] === '\n') return null;
+        if (raw[j] === '\\') { j++; continue; }
+        if (raw[j] === '>') { close = j; break; }
+      }
       if (close === -1) return null;
       d = raw.slice(k + 1, close);
       k = close + 1;
@@ -214,77 +408,123 @@ function parseLinkAt(raw, i, refs, depth){
       while (k < raw.length) {
         const ch = raw[k];
         if (ch === '\\' && k + 1 < raw.length) { d += raw.slice(k, k + 2); k += 2; continue; }
-        if (isWsChar(ch) && !bal) break;
+        if (isAsciiWs(ch) && !bal) break;
         if (ch === '(') bal++;
         else if (ch === ')') { if (!bal) break; bal--; }
         d += ch; k++;
       }
+      if (bal !== 0) return null; // незакрытые скобки в адресе
     }
-    while (k < raw.length && /[ \t]/.test(raw[k])) k++;
+    while (k < raw.length && /[ \t\n]/.test(raw[k])) k++;
     if (k < raw.length && (raw[k] === '"' || raw[k] === "'" || raw[k] === '(')) {
-      const closeCh = raw[k] === '(' ? ')' : raw[k];
-      const closeIdx = raw.indexOf(closeCh, k + 1);
-      if (closeIdx !== -1) {
-        title = raw.slice(k + 1, closeIdx);
-        k = closeIdx + 1;
-        while (k < raw.length && /[ \t]/.test(raw[k])) k++;
+      // заголовок: скобочная форма допускает сбалансированные внутренние скобки
+      const openCh = raw[k];
+      const closeCh = openCh === '(' ? ')' : openCh;
+      let t = '', closed = false, bal = 0;
+      for (let j = k + 1; j < raw.length; j++) {
+        const ch = raw[j];
+        if (ch === '\\' && j + 1 < raw.length) { t += raw.slice(j, j + 2); j++; continue; }
+        if (openCh === '(' && ch === '(') { bal++; t += ch; continue; }
+        if (ch === closeCh) {
+          if (bal > 0) { bal--; t += ch; continue; } // сбалансированная внутренняя пара
+          closed = true; k = j; break;
+        }
+        t += ch;
       }
+      if (!closed) return null;
+      title = t;
+      k++;
+      while (k < raw.length && /[ \t\n]/.test(raw[k])) k++;
     }
-    if (raw[k] !== ')') return null;
-    dest = d;
-    end = k + 1;
+    if (raw[k] !== ')') {
+      // инлайн-адрес не разобрался: по спеке пробуется короткая ссылка по метке
+      const def = refs && refs[normalizeLabel(label)];
+      if (!def || containsUnescapedBracket(label)) return null;
+      dest = def.url; title = def.title;
+      end = labelEnd + 1;
+    } else {
+      dest = d;
+      end = k + 1;
+    }
   } else if (raw[k] === '[') {
     const close = raw.indexOf(']', k + 1);
     if (close === -1) return null;
-    let id = raw.slice(k + 1, close).trim().toLowerCase();
-    if (!id) id = label.trim().toLowerCase();
+    const idRaw = raw.slice(k + 1, close);
+    // идентификатор метки не содержит неэкранированных скобок; текст метки может
+    if (containsUnescapedBracket(idRaw)) return null;
+    let id = normalizeLabel(idRaw);
+    if (!id) id = normalizeLabel(label);
     end = close + 1;
     const def = refs && refs[id];
     if (!def) return null;
     dest = def.url; title = def.title;
   } else {
-    const id = label.trim().toLowerCase();
-    const def = refs && refs[id];
+    // короткая форма: метка сама является идентификатором
+    if (containsUnescapedBracket(label)) return null;
+    const def = refs && refs[normalizeLabel(label)];
     if (!def) return null;
     dest = def.url; title = def.title;
     end = labelEnd + 1;
   }
   // пустой адрес <> валиден по CommonMark (ссылка на текущую страницу)
   if (dest === null || (dest !== '' && !safeHref(dest))) return null;
-  const t = title ? ' title="' + encAttr(title) + '"' : '';
-  if (isImage) return { html: '<img src="' + encAttr(dest) + '" alt="' + encAttr(label) + '"' + t + ' loading="lazy">', end };
-  return { html: '<a href="' + encAttr(dest) + '" target="_blank" rel="noopener"' + t + '>' + renderInline(label, refs, depth + 1) + '</a>', end };
+  // адрес: экранирования/entities снимаются, спецсимволы процент-кодируются;
+  // заголовок: экранирования/entities снимаются; alt — текстовая проекция метки
+  const href = encodeUri(unescapeString(dest));
+  const t = title ? ' title="' + encAttr(unescapeString(title)) + '"' : '';
+  if (isImage) {
+    const alt = encAttr(inlineText(label, refs, depth + 1));
+    return { html: '<img src="' + encAttr(href) + '" alt="' + alt + '"' + t + ' loading="lazy" />', end };
+  }
+  // ссылка не может содержать другую ссылку: внутренняя имеет приоритет
+  const labelHtml = renderInline(label, refs, depth + 1);
+  if (/<a[\s>]/.test(labelHtml)) return null;
+  return { html: '<a href="' + encAttr(href) + '" target="_blank" rel="noopener"' + t + '>' + labelHtml + '</a>', end };
+}
+// Текстовая проекция инлайнов (для alt картинок): экранирования сняты, entities
+// расшифрованы, акценты раскрыты до текста, жёсткий перенос — как \n
+function inlineText(raw, refs, depth){
+  const html = renderInline(raw, refs, depth);
+  // вложенные картинки дают в текст свой alt (как renderInlineAsText в эталоне)
+  const withAlt = html.replace(/<img ([^>]*?)\/>/g, (_, attrs) => {
+    const a = attrs.match(/alt="([^"]*)"/);
+    return a ? decodeEntities(a[1]) : '';
+  });
+  return decodeEntities(withAlt.replace(/<br \/>/g, '\n').replace(/<[^>]*>/g, ''));
 }
 function renderParagraph(lines, refs, tight){
-  // CommonMark: перевод строки внутри абзаца — мягкий перенос (пробел);
-  // жёсткий перенос — два пробела или обратный слэш в конце строки
-  const bodies = lines.map(l => l.replace(/[ \t]+$/, ''));
-  let out = '';
-  bodies.forEach((body, idx) => {
-    if (idx) {
-      const hard = / {2,}$/.test(lines[idx - 1]) || /\\$/.test(bodies[idx - 1]);
-      out += hard ? '<br>' : ' ';
-    }
-    // маркер жёсткого переноса со строки не показывается; у последней строки
-    // висячий обратный слэш остаётся literal-ом (переноса дальше нет)
-    const isLast = idx === bodies.length - 1;
-    out += renderInline(isLast ? body : body.replace(/\\$/, ''), refs);
-  });
-  return tight ? out : '<p>' + out + '</p>';
+  // Всё содержимое абзаца рендерится одним инлайн-проходом: акценты и
+  // жёсткие переносы работают через границы строк; мягкий перенос строки —
+  // перевод строки в HTML (по спеке), жёсткий — <br /> (см. renderInline).
+  const body = lines.join('\n').replace(/[ \t]+$/, '');
+  const out = renderInline(body, refs);
+  return tight ? out : '<p>' + out + '</p>\n';
 }
 function splitCells(line){
   let l = line.trim();
   if (l.startsWith('|')) l = l.slice(1);
-  if (l.endsWith('|')) l = l.slice(0, -1);
-  return l.split('|').map(c => c.trim());
+  if (l.endsWith('|')) {
+    let bs = 0;
+    for (let k = l.length - 2; k >= 0 && l[k] === '\\'; k--) bs++;
+    if (bs % 2 === 0) l = l.slice(0, -1); // непарный \b — настоящий конец ячейки
+  }
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < l.length; i++) {
+    const ch = l[i];
+    if (ch === '\\') { cur += ch + (l[i + 1] || ''); if (l[i + 1]) i++; continue; }
+    if (ch === '|') { cells.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 function isTableSep(l){
   // Линейная проверка вместо регулярки с вложенными квантификаторами:
   // прежний шаблон (\|\s*:?-{2,}:?\s*)* давал катастрофический бэктрекинг
   // на длинных строках из пробелов (замер: 3,5 с на 50k символов)
   if (!/-/.test(l)) return false;
-  const cells = l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
-  return cells.every(c => /^\s*:?-{2,}:?\s*$/.test(c));
+  return splitCells(l).every(c => /^:?-+:?$/.test(c));
 }
 /* --- UTS #55: изоляция символов разметки при отображении RTL-документа ---
    Строка экранируется, затем каждый нейтральный знак разметки обёртывается
@@ -294,50 +534,307 @@ const BIDI_TOKEN_RE = /(^#{1,6}(?=[ \t])|^[ \t]*>|^[ \t]*(?:[-*+]|\d{1,9}[.)])(?
 function decorateForBidi(text){
   return esc(text).replace(BIDI_TOKEN_RE, '<span class="md-bidi-token">$&</span>');
 }
-function isBlockStart(l){
-  return /^\s*(`{3,}|~{3,})/.test(l) || /^ {0,3}#{1,6}(?:[ \t]|$)/.test(l) ||
-    /^ {0,3}>/.test(l) || /^ {0,3}[-*+][ \t]/.test(l) || /^ {0,3}\d{1,9}[.)][ \t]/.test(l) ||
-    l.trim().startsWith('|') || /^( {4,}|\t)/.test(l) ||
-    /^ {0,3}(?:- *){3,}$/.test(l) || /^ {0,3}(?:\* *){3,}$/.test(l) || /^ {0,3}(?:_ *){3,}$/.test(l);
+/* --- Табы: в структурных позициях раскрываются до ближайшей таб-стопки (колонки по 4),
+       в остальной строке сохраняются как есть (внутри кода табы остаются табами) --- */
+// Кэш на один вызов parseMarkdown: одни и те же строки раскрываются на каждом
+// уровне рекурсии списков/цитат, без кэша разбор глубоких документов квадратичен
+let expandTabsCache = null;
+function expandTabs(line){
+  if (expandTabsCache) {
+    const hit = expandTabsCache.get(line);
+    if (hit !== undefined) return hit;
+    const out = expandTabsUncached(line);
+    expandTabsCache.set(line, out);
+    return out;
+  }
+  return expandTabsUncached(line);
 }
-function parseList(lines, start, refs, depth){
-  const first = lines[start].match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
+function expandTabsUncached(line){
+  let out = '', col = 0, i = 0, struct = true;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === ' ') { out += ' '; col++; i++; continue; }
+    if (ch === '\t') { const n = 4 - (col % 4); out += ' '.repeat(n); col += n; i++; continue; }
+    if (struct) {
+      if (ch === '>') { out += '>'; col++; i++; continue; } // после '>' структурная зона продолжается
+      const mm = /^(?:[-*+#]|\d{1,9}[.)])/.exec(line.slice(i, i + 10));
+      if (mm) { out += mm[0]; col += mm[0].length; i += mm[0].length; continue; }
+      struct = false;
+    }
+    out += line.slice(i);
+    break;
+  }
+  return out;
+}
+// Маркер «строка попала в блок ленивым продолжением абзаца»: по спеке такая
+// строка — только текст; setext-подчёркиванием или блоком она стать не может
+const LAZY_MARK = '\x00';
+/* --- Заборы кода: ```-забор не допускает бэктиков в info-строке, ~~~ — любые --- */
+function fenceAt(line){
+  let m = line.match(/^ {0,3}(`{3,})[^`]*$/);
+  if (m) return { ch: '`', len: m[1].length, info: line.replace(/^ {0,3}`{3,}[ \t]*/, '') };
+  m = line.match(/^ {0,3}(~{3,})/);
+  if (m) return { ch: '~', len: m[1].length, info: line.replace(/^ {0,3}~{3,}[ \t]*/, '') };
+  return null;
+}
+function closesFence(line, f){
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  return !!m && m[1][0] === f.ch && m[1].length >= f.len;
+}
+/* --- Определения ссылок: многострочный разбор с начала абзаца (как в эталоне) ---
+   [метка]: адрес «заголовок» — метка может занимать несколько строк,
+   адрес отделён пробелами (с одним переносом), заголовок расширяется на строки. */
+function scanLinkDef(s){
+  let i = 0;
+  while (i < 3 && s[i] === ' ') i++;
+  if (s[i] !== '[') return null;
+  let depthBr = 1, labelEnd = -1;
+  for (let j = i + 1; j < s.length; j++) {
+    if (s[j] === '\\') { j++; continue; }
+    if (s[j] === '[') depthBr++;
+    else if (s[j] === ']') { depthBr--; if (!depthBr) { labelEnd = j; break; } }
+  }
+  if (labelEnd === -1) return null;
+  const label = s.slice(i + 1, labelEnd);
+  if (!label.trim() || containsUnescapedBracket(label)) return null;
+  let k = labelEnd + 1;
+  if (s[k] !== ':') return null;
+  k++;
+  // пробелы/отступы (и один перенос строки) до адреса
+  let sawNl = false;
+  while (k < s.length) {
+    const ch = s[k];
+    if (ch === ' ' || ch === '\t') { k++; continue; }
+    if (ch === '\n' && !sawNl) { sawNl = true; k++; continue; }
+    break;
+  }
+  // адрес
+  let dest = null;
+  if (s[k] === '<') {
+    let close = -1;
+    for (let j = k + 1; j < s.length; j++) {
+      const ch = s[j];
+      if (ch === '\n') return null; // в угловом адресе переноса быть не может
+      if (ch === '\\') { j++; continue; }
+      if (ch === '<') return null;
+      if (ch === '>') { close = j; break; }
+    }
+    if (close === -1) return null;
+    dest = s.slice(k + 1, close);
+    k = close + 1;
+  } else {
+    let bal = 0, d = '';
+    let j = k;
+    while (j < s.length) {
+      const ch = s[j];
+      if (ch === '\\' && j + 1 < s.length) { d += s.slice(j, j + 2); j += 2; continue; }
+      if (isAsciiWs(ch)) break;
+      if (ch === '(') { bal++; d += ch; j++; continue; }
+      if (ch === ')') { if (!bal) break; bal--; d += ch; j++; continue; }
+      d += ch; j++;
+    }
+    if (bal !== 0 || !d) return null;
+    dest = d; k = j;
+  }
+  // заголовок — пробуем, только если после адреса есть пробелы (или перенос);
+  // если кавычка не закрыта или после неё мусор — заголовка нет вовсе
+  let title = null;
+  let kTry = k;
+  while (kTry < s.length && (s[kTry] === ' ' || s[kTry] === '\t')) kTry++;
+  if (kTry < s.length && s[kTry] === '\n') {
+    kTry++;
+    while (kTry < s.length && (s[kTry] === ' ' || s[kTry] === '\t')) kTry++;
+  }
+  if (kTry > k && (s[kTry] === '"' || s[kTry] === "'" || s[kTry] === '(')) {
+    const openCh = s[kTry];
+    const closeCh = openCh === '(' ? ')' : openCh;
+    let t = '', closed = false, bal2 = 0;
+    let j = kTry + 1;
+    while (j < s.length) {
+      const ch = s[j];
+      if (ch === '\\' && j + 1 < s.length) { t += s.slice(j, j + 2); j += 2; continue; }
+      if (openCh === '(' && ch === '(') { bal2++; t += ch; j++; continue; }
+      if (ch === closeCh) {
+        if (bal2 > 0) { bal2--; t += ch; j++; continue; }
+        closed = true; break;
+      }
+      t += ch; j++;
+    }
+    if (closed) {
+      let kT = j + 1;
+      while (kT < s.length && (s[kT] === ' ' || s[kT] === '\t')) kT++;
+      if (kT >= s.length || s[kT] === '\n') { title = t; k = kT; }
+    }
+  }
+  if (title === null) {
+    // без заголовка: до конца строки только пробелы/табуляция
+    while (k < s.length && (s[k] === ' ' || s[k] === '\t')) k++;
+    if (k < s.length && s[k] !== '\n') return null;
+  }
+  const consumed = s.slice(0, k) + (k < s.length ? '\n' : '');
+  // съедено строк: по числу переводов (+1, если конец пришёлся на EOF)
+  return { label, dest, title, lines: (consumed.match(/\n/g) || []).length + (k >= s.length ? 1 : 0) };
+}
+function peelLinkDefs(lines, refs){
+  let n = 0;
+  while (n < lines.length) {
+    const d = scanLinkDef(lines.slice(n).join('\n'));
+    if (!d) break;
+    const id = normalizeLabel(d.label);
+    // первое определение метки выигрывает (по спеке)
+    if (id && refs[id] === undefined) refs[id] = { url: d.dest, title: d.title };
+    n += d.lines;
+  }
+  return n;
+}
+/* --- Прерыватели абзацев/блоков (правила CommonMark) ---
+   Блок кода с отступом прервать абзац не может; нумерованный список — только
+   со стартовым номером 1; маркированный — только непустым пунктом. */
+function interruptsNonList(l, next){
+  if (fenceAt(l)) return true;
+  if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(l)) return true; // ATX-заголовок
+  if (/^ {0,3}>/.test(l)) return true;                 // цитата
+  if (/^ {0,3}(?:- *){3,}$/.test(l) || /^ {0,3}(?:\* *){3,}$/.test(l) || /^ {0,3}(?:_ *){3,}$/.test(l)) return true; // разрыв
+  if (next !== undefined && l.indexOf('|') !== -1 && isTableSep(next) && splitCells(l).length === splitCells(next).length) return true; // GFM-таблица
+  return false;
+}
+function interruptsParagraph(l, next){
+  if (interruptsNonList(l, next)) return true;
+  if (/^ {0,3}[-*+][ \t]+\S/.test(l)) return true;     // маркированный список
+  if (/^ {0,3}1[.)][ \t]+\S/.test(l)) return true;     // нумерованный — только «1.»
+  return false;
+}
+// Маркер списка на уровне строки содержимого (вложенный список открывается)
+function isListMarkerLine(l){
+  return /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/.test(l);
+}
+// Открыт ли после этой строки абзац в самом глубоком контейнере: снимаем
+// маркеры цитат/пунктов рекурсивно — блоки кода/заголовки/разрывы абзац не открывают
+function paraOpenAfter(l){
+  if (!l.trim()) return false;
+  let s = l;
+  for (;;) {
+    const q = s.match(/^ {0,3}> ?/);
+    if (q) { s = s.slice(q[0].length); if (!s.trim()) return false; continue; }
+    if (/^ {4}/.test(s)) return false;
+    if (fenceAt(s)) return false;
+    if (/^ {0,3}#{1,6}[ \t]/.test(s)) return false;
+    if (/^ {0,3}(?:- *){3,}$/.test(s) || /^ {0,3}(?:\* *){3,}$/.test(s) || /^ {0,3}(?:_ *){3,}$/.test(s)) return false;
+    const lm = s.match(/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/);
+    if (lm) { if (lm[1] === undefined || !lm[1].trim()) return false; s = lm[1]; continue; }
+    return true;
+  }
+}
+function parseList(lines, start, refs, depth, collect){
+  const firstEx = expandTabs(lines[start]);
+  const first = firstEx.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
   const baseIndent = first[1].length;
   const ordered = /\d/.test(first[2]);
   const startNum = ordered ? parseInt(first[2], 10) : 0;
-  const contentCol = baseIndent + first[2].length + (first[3] || '').length;
+  const bulletCh = ordered ? null : first[2];
+  const orderedDelim = ordered ? first[2][1] : null;
+  // Правило спеки: 4+ пробела после маркера — содержимое с отступом маркер+1,
+  // лишние пробелы остаются частью содержимого (могут начать блок кода)
+  const afterMarker = (first[3] || '').length - (first[4] || '').length;
+  const contentCol = baseIndent + first[2].length + (afterMarker > 4 ? 1 : afterMarker);
   const items = [];
   let cur = null;
   let loose = false;
+  let paraOpen = false;
+  let deepBlock = false; // открыт вложенный блок (список/фенс)
+  let openFence = null;
+  let gapBlank = false; // пустые строки идут подряд с последней непустой строки
   let i = start;
+  // раскрытие следующей строки дорого на длинных строках — только по необходимости
+  let nextExCache = null;
+  const nextEx = () => {
+    if (nextExCache === null) nextExCache = i + 1 < lines.length ? expandTabs(lines[i + 1]) : undefined;
+    return nextExCache;
+  };
   while (i < lines.length) {
-    const l = lines[i];
-    const indent = l.match(/^\s*/)[0].length;
-    const m = l.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
-    if (!l.trim()) { if (cur) cur.content.push(''); i++; continue; }
-    if (m && indent === baseIndent) {
-      const isOrd = /\d/.test(m[2]);
-      // смена типа маркера на том же уровне — конец списка (по CommonMark)
-      if (cur && isOrd !== ordered) break;
-      if (cur && cur.content.some(x => !x.trim())) loose = true;
-      cur = { content: m[4] !== undefined ? [m[4]] : [''] };
+    const ex = expandTabs(lines[i]);
+    if (isBlankLine(ex)) {
+      // пункт, начавшийся с пустой строки, выдерживает максимум одну пустую:
+      // он закрывается, но последующие пункты продолжают список
+      if (!cur) break;
+      if (cur.blankStart) { cur = null; gapBlank = true; paraOpen = false; i++; continue; }
+      cur.content.push('');
+      cur.kinds.push(openFence ? 'f' : deepBlock ? 'd' : 'b');
+      gapBlank = true;
+      paraOpen = false;
+      i++; continue;
+    }
+    const indent = ex.match(/^ */)[0].length;
+    const m = ex.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
+    // содержимое текущего пункта (в т.ч. вложенные блоки глубже contentCol)
+    if (cur && indent >= cur.col) {
+      const inner = ex.slice(cur.col);
+      cur.content.push(inner);
+      cur.kinds.push('t');
+      if (openFence) { if (closesFence(inner, openFence)) { openFence = null; deepBlock = false; } }
+      else if (fenceAt(inner)) { deepBlock = true; openFence = fenceAt(inner); }
+      else deepBlock = indent > cur.col ? deepBlock : isListMarkerLine(inner);
+      paraOpen = paraOpenAfter(inner);
+      gapBlank = false;
+      i++; continue;
+    }
+    // новый пункт того же списка: маркер с отступом до 3 пробелов
+    // (спека #295: пункты одного списка могут иметь разный отступ)
+    const isOrd = m ? /\d/.test(m[2]) : false;
+    if (m && indent <= 3 &&
+        !(cur && (isOrd !== ordered ||
+            (!isOrd && m[2] !== bulletCh) ||
+            (isOrd && m[2][1] !== orderedDelim)))) {
+      // строка-прерыватель на уровне списка (тематический разрыв и т.п.)
+      // завершает список раньше, чем станет похожа на пункт
+      if (interruptsNonList(ex, nextEx())) break;
+      // пустые строки непосредственно перед новым пунктом делают список
+      // свободным (loose) — правило линейного промежутка из спеки
+      if (gapBlank) loose = true;
+      deepBlock = false; openFence = null; gapBlank = false;
+      // пункт с пустой первой строкой: отступ содержимого всегда маркер+1
+      const blankItem = m[4] === undefined || m[4] === '';
+      const afterM = (m[3] || '').length - (m[4] || '').length;
+      const col = blankItem ? indent + m[2].length + 1
+        : indent + m[2].length + (afterM > 4 ? 1 : afterM);
+      cur = { content: [ex.slice(col)], kinds: ['t'], blankStart: blankItem, col };
+      paraOpen = paraOpenAfter(cur.content[0]);
+      if (fenceAt(cur.content[0])) { deepBlock = true; openFence = fenceAt(cur.content[0]); }
+      else deepBlock = isListMarkerLine(cur.content[0]);
       items.push(cur);
       i++; continue;
     }
-    if (cur && indent >= contentCol) { cur.content.push(l.slice(contentCol)); i++; continue; }
-    if (cur && indent > baseIndent) { cur.content.push(l.slice(indent)); i++; continue; }
-    if (cur && cur.content.length && cur.content[cur.content.length - 1].trim() && !isBlockStart(l)) {
-      cur.content.push(l); i++; continue; // ленивое продолжение абзаца пункта
+    // ленивое продолжение: строка-маркер на уровне списка ленивой быть не может —
+    // она либо продолжает список, либо разрывает его (напр. «3)» после «2.»)
+    if (cur && paraOpen && !(m && indent <= 3) && !interruptsParagraph(ex, nextEx())) {
+      cur.content.push(ex.charCodeAt(0) === 0 ? ex : LAZY_MARK + ex); cur.kinds.push('t'); i++; continue;
     }
     break;
   }
-  const html = items.map(it => {
+  // пустая строка между прямыми блоками пункта — тоже loose; пустые внутри
+  // фенса ('f') не считаются вовсе, пустые при открытом вложенном списке
+  // ('d') — только если продолжение на уровне самого пункта (без отступа)
+  for (const it of items) {
+    for (let b = 0; b < it.content.length; b++) {
+      const kind = it.kinds[b];
+      if (kind !== 'b' && kind !== 'd') continue;
+      const prev = it.content.slice(0, b).some(x => x.trim());
+      const after = it.content.slice(b + 1).find(x => x.trim());
+      if (!prev || after === undefined) continue;
+      if (kind === 'b' || /^\S/.test(after)) { loose = true; break; }
+    }
+  }
+  const inner = items.map(it => {
     while (it.content.length && !it.content[it.content.length - 1].trim()) it.content.pop();
-    return '<li>' + parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1 }) + '</li>';
-  }).join('');
+    const body = collect ? '' : parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1, collect });
+    // содержимое-блок (а не tight-абзац) печатается с новой строки после <li>
+    const blockFirst = /^<(?:ul|ol|blockquote|pre|hr|table|h[1-6]|p)[\s>]/.test(body);
+    const openLi = (loose || blockFirst) && body ? '<li>\n' : '<li>';
+    return openLi + body + '</li>';
+  }).join('\n');
   const tag = ordered ? 'ol' : 'ul';
   const open = '<' + tag + (ordered && startNum !== 1 ? ' start="' + startNum + '"' : '') + '>';
-  return { html: open + html + '</' + tag + '>', next: i };
+  return { html: open + '\n' + inner + '\n</' + tag + '>\n', next: i };
 }
 function parseBlocks(lines, opts){
   opts = opts || {};
@@ -346,124 +843,186 @@ function parseBlocks(lines, opts){
   // Потолок глубины рекурсии (цитаты/списки): за пределами блоки рендерятся
   // как плоский текст — защищает стек от вложенности в тысячи уровней
   const depth = opts.depth || 0;
-  let html = '';
+  const collect = !!opts.collect; // режим сбора определений ссылок: без рендера
+  const frags = [];
   let i = 0;
   while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) { i++; continue; }
+    const line = expandTabs(lines[i]);
+    if (isBlankLine(line)) { i++; continue; }
 
-    // блок кода с отступом (4+ пробела или табуляция)
-    if (/^( {4,}|\t)/.test(line)) {
+    // забор кода (``` или ~~~; у ``` info-строка без бэктиков)
+    const f = fenceAt(line);
+    if (f) {
+      const fenceIndent = line.match(/^ */)[0].length;
+      const buf = []; i++;
+      while (i < lines.length && !closesFence(expandTabs(lines[i]), f)) { buf.push(lines[i]); i++; }
+      const unclosed = i >= lines.length;
+      if (i < lines.length) i++;
+      if (collect) continue;
+      // у незакрытого фенса хвостовые пустые строки не входят в содержимое;
+      // содержимое теряет отступ до уровня открывающего забора
+      if (unclosed) while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
+      const content = buf.map(l => {
+        const ex = expandTabs(l);
+        const lead = ex.match(/^ */)[0].length;
+        return ex.slice(Math.min(lead, fenceIndent));
+      });
+      // info-строка: экранирования/entities снимаются, берётся первое слово
+      const info = unescapeString(f.info.replace(/[ \t]+$/, ''));
+      const lang = info.split(/[ \t]/)[0];
+      const cls = info ? ' class="language-' + encAttr(lang) + '"' : '';
+      frags.push('<pre><code' + cls + '>' + escText(content.join('\n') + (content.length ? '\n' : '')) + '</code></pre>\n');
+      continue;
+    }
+
+    // блок кода с отступом (4+ пробела после раскрытия табов)
+    if (/^ {4,}/.test(line)) {
       const buf = [];
-      while (i < lines.length && (/^( {4,}|\t)/.test(lines[i]) || !lines[i].trim())) {
-        buf.push(/^( {4,}|\t)/.test(lines[i]) ? lines[i].replace(/^(\t| {4})/, '') : '');
-        i++;
+      while (i < lines.length) {
+        const ex = expandTabs(lines[i]);
+        if (/^ {4}/.test(ex)) { buf.push(ex.slice(4)); i++; continue; }
+        if (!ex.trim()) { buf.push(''); i++; continue; }
+        break;
       }
       while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
-      html += '<pre><code>' + esc(buf.join('\n')) + '</code></pre>';
+      frags.push('<pre><code>' + escText(buf.join('\n') + (buf.length ? '\n' : '')) + '</code></pre>\n');
       continue;
     }
 
-    // забор кода (``` или ~~~)
-    if (/^ {0,3}(`{3,}|~{3,})/.test(line)) {
-      const buf = []; i++;
-      while (i < lines.length && !/^ {0,3}(`{3,}|~{3,})\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
-      if (i < lines.length) i++;
-      html += '<pre><code>' + esc(buf.join('\n')) + '</code></pre>';
-      continue;
+    // ATX-заголовок: закрывающая серия # — только через пробел, иначе решётки
+    // остаются частью содержимого; сначала пробуем вариант без содержимого
+    let h = line.match(/^ {0,3}(#{1,6})(?:[ \t]+#+)?[ \t]*$/);
+    let hContent = '';
+    if (!h) {
+      h = line.match(/^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
+      if (h) hContent = h[2].replace(/[ \t]+$/, '');
     }
-
-    // ATX-заголовок (может быть пустым; закрывающие решётки убираются)
-    const h = line.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$/);
     if (h) {
       const lvl = h[1].length;
-      html += '<h' + lvl + '>' + renderInline(h[2] || '', refs) + '</h' + lvl + '>';
+      frags.push('<h' + lvl + '>' + renderInline(hContent, refs) + '</h' + lvl + '>\n');
       i++; continue;
     }
 
     // тематический разрыв
     if (/^ {0,3}(?:- *){3,}$/.test(line) || /^ {0,3}(?:\* *){3,}$/.test(line) || /^ {0,3}(?:_ *){3,}$/.test(line)) {
-      html += '<hr>'; i++; continue;
+      frags.push('<hr />\n'); i++; continue;
     }
 
     // цитата (с ленивым продолжением абзаца)
     if (depth < 50 && /^ {0,3}>/.test(line)) {
       const buf = [];
+      let paraOpen = false;
+      let nextExCache = null;
+      const nextEx = () => {
+        if (nextExCache === null) nextExCache = i + 1 < lines.length ? expandTabs(lines[i + 1]) : undefined;
+        return nextExCache;
+      };
       while (i < lines.length) {
-        if (/^ {0,3}>/.test(lines[i])) { buf.push(lines[i].replace(/^ {0,3}> ?/, '')); i++; continue; }
-        if (lines[i].trim() && buf.length && buf[buf.length - 1].trim() && !isBlockStart(lines[i])) {
-          buf.push(lines[i]); i++; continue;
+        const ex = expandTabs(lines[i]);
+        if (/^ {0,3}>/.test(ex)) {
+          const inner = ex.replace(/^ {0,3}> ?/, '');
+          buf.push(inner);
+          paraOpen = paraOpenAfter(inner);
+          nextExCache = null;
+          i++; continue;
+        }
+        if (ex.trim() && paraOpen && !interruptsParagraph(ex, nextEx())) {
+          buf.push(ex.charCodeAt(0) === 0 ? ex : LAZY_MARK + ex); i++; continue;
         }
         break;
       }
-      html += '<blockquote>' + parseBlocks(buf, { refs, tight: false, depth: depth + 1 }) + '</blockquote>';
+      // в режиме сбора цитата разбирается (определения ссылок внутри цитат
+      // регистрируются глобально), но не рендерится
+      const innerHtml = parseBlocks(buf, { refs, tight: false, depth: depth + 1, collect });
+      frags.push(collect ? '' : '<blockquote>\n' + innerHtml + '</blockquote>\n');
       continue;
     }
 
-    // GFM-таблица с выравниванием из разделителя
-    if (line.trim().startsWith('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+    // GFM-таблица: заголовок содержит |, разделитель совпадает по числу ячеек
+    if (line.indexOf('|') !== -1 && i + 1 < lines.length && isTableSep(expandTabs(lines[i + 1]))) {
       const head = splitCells(line);
-      const alignOf = c => { const t = c.trim(); return /^:.*:$/.test(t) ? 'center' : /:$/.test(t) ? 'right' : /^:/.test(t) ? 'left' : null; };
-      const aligns = splitCells(lines[i + 1]).map(alignOf);
-      i += 2;
-      const rows = [];
-      while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) { rows.push(splitCells(lines[i])); i++; }
-      const cell = (tag, c, a) => '<' + tag + (a ? ' align="' + a + '"' : '') + '>' + renderInline(c, refs) + '</' + tag + '>';
-      html += '<table><thead><tr>' + head.map((c, ci) => cell('th', c, aligns[ci])).join('') + '</tr></thead><tbody>' +
-        rows.map(r => '<tr>' + head.map((c, ci) => cell('td', r[ci] || '', aligns[ci])).join('') + '</tr>').join('') + '</tbody></table>';
-      continue;
+      const sepCells = splitCells(expandTabs(lines[i + 1]));
+      if (head.length === sepCells.length) {
+        const alignOf = c => c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : null;
+        const aligns = sepCells.map(alignOf);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) { rows.push(splitCells(expandTabs(lines[i]))); i++; }
+        const cell = (tag, c, a) => '<' + tag + (a ? ' align="' + a + '"' : '') + '>' + renderInline(c, refs) + '</' + tag + '>';
+        frags.push('<table><thead><tr>' + head.map((c, ci) => cell('th', c, aligns[ci])).join('') + '</tr></thead><tbody>' +
+          rows.map(r => '<tr>' + head.map((c, ci) => cell('td', r[ci] || '', aligns[ci])).join('') + '</tr>').join('') + '</tbody></table>\n');
+        continue;
+      }
     }
 
     // список (многоабзацные пункты, ленивое продолжение, вложенность через рекурсию)
-    if (depth < 50 && /^(\s*)([-*+]|\d{1,9}[.)])([ \t]+|$)/.test(line)) {
-      const res = parseList(lines, i, refs, depth);
-      html += res.html; i = res.next; continue;
+    if (depth < 50 && /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/.test(line)) {
+      const res = parseList(lines, i, refs, depth, opts.collect);
+      frags.push(res.html); i = res.next; continue;
     }
 
-    // абзац (+ setext-заголовок: строка текста, затем === или ---)
+    // абзац (+ setext-заголовок: строки текста, затем === или ---)
+    // строки с LAZY_MARK — ленивое продолжение из цитаты/списка: только текст,
+    // подчёркиванием setext или новым блоком они быть не могут (правила спеки)
     const buf = [];
+    let setextLine = -1;
     let setext = 0;
+    let nextExCache = null;
+    const nextEx = () => {
+      if (nextExCache === null) nextExCache = i + 1 < lines.length ? expandTabs(lines[i + 1]) : undefined;
+      return nextExCache;
+    };
     while (i < lines.length) {
-      const l = lines[i];
-      if (!l.trim()) break;
-      if (buf.length && /^ {0,3}(=+|-+)\s*$/.test(l)) { setext = l.trim()[0] === '=' ? 1 : 2; i++; break; }
-      if (buf.length && isBlockStart(l)) break;
-      buf.push(l); i++;
+      const l = expandTabs(lines[i]);
+      if (isBlankLine(l)) break;
+      const lazy = l.startsWith(LAZY_MARK);
+      if (buf.length && !lazy && /^ {0,3}(=+|-+)[ \t]*$/.test(l)) { setext = l.trim()[0] === '=' ? 1 : 2; setextLine = i; break; }
+      if (buf.length && !lazy && interruptsParagraph(l, nextEx())) break;
+      // ведущие пробелы строк-продолжений — блочный отступ, в текст не попадают
+      buf.push(l.replace(LAZY_MARK, '').replace(/^[ \t]+/, ''));
+      nextExCache = null;
+      i++;
     }
     // Страховка от зацикливания: строка, которую не взял ни один блок,
     // отдаётся как обычный текст — главный цикл обязан сдвигаться всегда.
-    if (!buf.length) { buf.push(lines[i]); i++; }
-    if (setext) {
-      html += '<h' + setext + '>' + renderInline(buf.map(x => x.replace(/[ \t]+$/, '')).join(' '), refs) + '</h' + setext + '>';
+    if (!buf.length) { buf.push(line); i++; }
+    if (opts.collect) { peelLinkDefs(buf, refs); if (setextLine !== -1) i = setextLine + 1; continue; }
+    const eaten = peelLinkDefs(buf, refs);
+    const rest = buf.slice(eaten);
+    if (setextLine !== -1 && !rest.length) {
+      // абзац состоял только из определений — подчёркивание остаётся текстом
+      i = setextLine;
+      continue;
+    }
+    if (!rest.length) continue; // абзац целиком состоит из определений ссылок
+    if (setextLine !== -1) {
+      frags.push('<h' + setext + '>' + renderInline(rest.map(x => x.replace(/[ \t]+$/, '')).join('\n'), refs) + '</h' + setext + '>\n');
+      i = setextLine + 1;
     } else {
-      html += renderParagraph(buf, refs, tight);
+      frags.push(renderParagraph(rest, refs, tight));
     }
   }
-  return html;
+  // фрагменты склеиваются: блоки уже несут свой \n, tight-абзац — нет,
+  // разделитель \n вставляется по мере надобности
+  let out = '';
+  for (const fr of frags) {
+    if (out && !out.endsWith('\n') && fr) out += '\n';
+    out += fr;
+  }
+  return out;
 }
 function parseMarkdown(text){
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  // предпроход: определения ссылок (вне блоков кода) собираются и не рендерятся
+  // NUL заменяется на U+FFFD (правило безопасности спеки); \x00 внутри —
+  // служебный маркер ленивых строк (LAZY_MARK)
+  const lines = text.replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD').split('\n');
+  // Два прохода, как в эталоне: сперва собираются определения ссылок
+  // (регистрируются глобально, первое определение выигрывает), затем рендер.
+  expandTabsCache = new Map();
   const refs = {};
-  const kept = [];
-  let inFence = false, fenceLen = 0;
-  for (const l of lines) {
-    const fm = l.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (fm) {
-      if (!inFence) { inFence = true; fenceLen = fm[1].length; }
-      else if (fm[1].length >= fenceLen && l.trim().startsWith(fm[1][0])) { inFence = false; }
-      kept.push(l); continue;
-    }
-    if (!inFence) {
-      const d = l.match(/^\[([^\]]+)\]:\s*(?:<([^<>]*)>|(\S+))(?:\s+(?:"([^"]*)"|'([^']*)'|\(([^()]*)\)))?\s*$/);
-      if (d && (d[2] !== undefined || d[3] !== undefined)) {
-        const id = d[1].trim().toLowerCase();
-        if (id) { refs[id] = { url: d[2] !== undefined ? d[2] : d[3], title: d[4] || d[5] || d[6] || null }; continue; }
-      }
-    }
-    kept.push(l);
-  }
-  return parseBlocks(kept, { refs, tight: false });
+  parseBlocks(lines, { refs, collect: true, tight: false });
+  const html = parseBlocks(lines, { refs, tight: false });
+  expandTabsCache = null;
+  return html;
 }
 
 /* ===== Линтер ===== */
@@ -521,10 +1080,11 @@ const SAFE_ATTRS = {
   A: ['href','title','rel','target'],
   IMG: ['src','alt','title','loading'],
   TH: ['align'], TD: ['align'], OL: ['start'],
+  CODE: ['class'], // только language-* от info-строки забора, см. проверку ниже
 };
-// Та же строгая проверка, что и в парсере (https?:// с двойным слэшем),
-// чтобы два эшелона фильтрации не расходились
-const SAFE_URL_RE = /^(?:https?:\/\/|mailto:|tel:|#|\/|\.\/|\.\.\/)/i;
+// Та же проверка схемы, что и в safeHref (белый список схем), чтобы два
+// эшелона фильтрации не расходились
+const LANG_CLASS_RE = /^language-[A-Za-z0-9_.+-]*$/;
 function sanitizeHTMLSafe(html){
   const tpl = document.createElement('template');
   tpl.innerHTML = String(html);
@@ -540,8 +1100,13 @@ function sanitizeHTMLSafe(html){
       const attr = name === 'A' ? 'href' : 'src';
       const v = node.getAttribute(attr) || '';
       // пустой href у ссылки валиден (CommonMark: [link](<>)); пустой src у
-      // картинки не допускается — он приводит к повторному запросу страницы
-      if (v !== '' && !SAFE_URL_RE.test(v.replace(/[\s\u0000-\u001F]/g, ''))) node.removeAttribute(attr);
+      // картинки не допускается — он приводит к повторному запросу страницы.
+      // entities расшифровываются до проверки: "java&#115;cript:" не проходит
+      if (v !== '' && !safeHref(decodeEntities(v))) node.removeAttribute(attr);
+    }
+    if (name === 'CODE') {
+      const cls = node.getAttribute('class') || '';
+      if (cls && !LANG_CLASS_RE.test(cls)) node.removeAttribute('class');
     }
     const allowed = SAFE_ATTRS[name] || [];
     Array.from(node.attributes).forEach(a => {

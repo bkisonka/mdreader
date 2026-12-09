@@ -404,12 +404,14 @@ async function main() {
     ed.setValue('| a | b |\n| -x- | --- |\n| c | d |');
     check('разделитель: мусорная ячейка не распознаётся', !el.shadowRoot.querySelector('.md-preview-content table'));
 
-    // санитайзер: https: без // больше не проходит второй эшелон
-    const frag = w.MdEditor.sanitizeHTMLSafe('<a href="https:no-slashes">t</a><a href="https://ok.example.com">k</a>');
+    // санитайзер: тот же запрет схем, что и в safeHref (javascript: — запрещена,
+    // относительные и нестандартные схемы валидны по CommonMark)
+    const frag = w.MdEditor.sanitizeHTMLSafe('<a href="javascript:1">bad</a><a href="https://ok.example.com">good</a><a href="page.md">rel</a>');
     const tmp = w.document.createElement('div');
     tmp.appendChild(frag.cloneNode(true));
-    check('санитайзер: https: без // отброшен', !tmp.querySelectorAll('a')[0].hasAttribute('href'));
-    check('санитайзер: полноценный https сохранён', tmp.querySelectorAll('a')[1].getAttribute('href') === 'https://ok.example.com');
+    check('санитайзер: javascript: снят', !tmp.querySelectorAll('a')[0].hasAttribute('href'));
+    check('санитайзер: https сохранён', tmp.querySelectorAll('a')[1].getAttribute('href') === 'https://ok.example.com');
+    check('санитайзер: относительная ссылка сохранена', tmp.querySelectorAll('a')[2].getAttribute('href') === 'page.md');
 
     // клавиатурный доступ к вкладкам
     const sh = el.shadowRoot;
@@ -428,21 +430,21 @@ async function main() {
     const w = makeDom();
     const { el, ed } = mountFresh(w);
     const pv = () => el.shadowRoot.querySelector('.md-preview-content');
-    // мягкий перенос: перевод строки внутри абзаца = пробел, а не <br>
+    // мягкий перенос: перевод строки внутри абзаца = \n в HTML (по спеке)
     ed.setValue('первая строка\nвторая строка');
-    check('переносы: мягкий перенос — пробел', pv().querySelectorAll('br').length === 0 &&
-      pv().querySelector('p').textContent === 'первая строка вторая строка');
+    check('переносы: мягкий перенос — \\n без <br>', pv().querySelectorAll('br').length === 0 &&
+      pv().querySelector('p').textContent === 'первая строка\nвторая строка');
     // жёсткий перенос: два пробела в конце строки
     ed.setValue('первая строка  \nвторая строка');
-    check('переносы: два пробела — жёсткий перенос <br>', pv().querySelectorAll('br').length === 1 &&
-      pv().querySelector('p').textContent === 'первая строкавторая строка');
+    check('переносы: два пробела — жёсткий перенос <br />', pv().querySelectorAll('br').length === 1 &&
+      pv().querySelector('p').textContent === 'первая строка\nвторая строка');
     // жёсткий перенос: обратный слэш, маркер не показывается
     ed.setValue('первая строка\\\nвторая строка');
     check('переносы: слэш — жёсткий перенос без следа маркера', pv().querySelectorAll('br').length === 1 &&
       !pv().textContent.includes('\\'));
     // одиночный хвостовой пробел — игнорируется, текст без лишнего пробела
     ed.setValue('первая строка \nвторая строка');
-    check('переносы: один хвостовой пробел игнорируется', pv().querySelector('p').textContent === 'первая строка вторая строка');
+    check('переносы: один хвостовой пробел игнорируется', pv().querySelector('p').textContent === 'первая строка\nвторая строка');
     // линтер: ровно два пробела — не ошибка; один — ошибка
     ed.setValue('перенос корректный  \nхвост с одним пробелом \n');
     const tw = el.shadowRoot.querySelectorAll('.md-lint-item');
@@ -472,11 +474,11 @@ async function main() {
       has(/title="Реф"/) && !html().includes('[ид]:'));
     ed.setValue('Заголовок-текст\n=====\n\nПодзаголовок\n---\n\n    код с отступом');
     check('CM: setext-заголовки и блок кода с отступом', has(/<h1>Заголовок-текст<\/h1>/) &&
-      has(/<h2>Подзаголовок<\/h2>/) && has(/<pre><code>код с отступом<\/code><\/pre>/));
+      has(/<h2>Подзаголовок<\/h2>/) && has(/<pre><code>код с отступом\n<\/code><\/pre>/));
     ed.setValue('| л | ц | п |\n|:---|:---:|---:|\n| 1 | 2 | 3 |');
     check('CM/GFM: выравнивание колонок таблицы', has(/align="left"/) && has(/align="center"/) && has(/align="right"/));
     ed.setValue('- пункт\n  продолжение\n\n- второй');
-    check('CM: продолжение и многоабзацность пунктов', has(/пункт продолжение/) && has(/<li><p>второй<\/p><\/li>/));
+    check('CM: продолжение и многоабзацность пунктов', has(/пункт\nпродолжение/) && has(/<li>\n<p>второй<\/p>\n<\/li>/));
     ed.setValue('a*b*c и ~~зачёркнутый~~');
     check('CM: внутрисловный * работает, зачёркивание на месте', has(/a<em>b<\/em>c/) && has(/<del>зачёркнутый<\/del>/));
   }
@@ -625,6 +627,136 @@ async function main() {
     w.MdEditor.mount(d, { storageKey: 'rtl-arabic' });
     check('восстановление: rtl с арабским текстом сохраняется',
       d.shadowRoot.querySelector('.md-editor').getAttribute('dir') === 'rtl');
+  }
+
+  /* ===== 24. Соответствие CommonMark 0.31.2: регрессии этой выправки ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const pv = () => el.shadowRoot.querySelector('.md-preview-content');
+    const html = () => pv().innerHTML;
+    const has = re => re.test(html());
+    // блок кода с отступом не может прервать абзац
+    ed.setValue('текст\n    с отступом\nпродолжение');
+    check('CM: код с отступом не рвёт абзац', has(/<p>текст\nс отступом\nпродолжение<\/p>/) && !has(/<pre>/));
+    // нумерованный список не со start=1 не прерывает абзац
+    ed.setValue('окончание фразы\n14. продолжение');
+    check('CM: 14. не прерывает абзац', has(/<p>окончание фразы\n14\. продолжение<\/p>/));
+    ed.setValue('окончание фразы\n1. продолжение');
+    check('CM: 1. прерывает абзац', has(/<p>окончание фразы<\/p>/) && !!pv().querySelector('ol'));
+    // пара «открыватель без закрывателя»: лишняя звёздка остаётся literal (спека #356)
+    ed.setValue('**foo*');
+    check('CM: **foo* -> *<em>foo</em>', has(/\*<em>foo<\/em>/));
+    ed.setValue('*foo**bar*');
+    check('CM: *foo**bar* -> <em>foo**bar</em>', has(/<em>foo\*\*bar<\/em>/));
+    // разделители между парой снимаются со стека
+    ed.setValue('*foo _bar* baz_');
+    check('CM: *foo _bar* baz_', has(/<em>foo _bar<\/em> baz_/));
+    // entities: числовые и именованные
+    ed.setValue('&amp; &copy; &#35; &#x22; &#0; &MadeUpEntity; &');
+    check('CM: entities', has(/&amp; © # " \uFFFD &amp;MadeUpEntity;/) && has(/&amp;<\/p>/));
+    // ATX: закрывающая серия решёток — только через пробел
+    ed.setValue('## foo## bar ### ###');
+    check('CM: ATX закрывающие решётки', pv().querySelector('h2').textContent === 'foo## bar ###');
+    // таблица без ведущего пайпа и с одной чертой в разделителе
+    ed.setValue('a | b\n- | -\n1 | 2');
+    check('GFM: таблица без ведущего | и с одиночной чертой', !!pv().querySelector('table') && pv().querySelectorAll('td').length === 2);
+    // несовпадение числа ячеек — не таблица (setext выигрывает)
+    ed.setValue('a | b\n---\n');
+    check('GFM: разделитель с другой колонкой -> setext h2', !pv().querySelector('table') && !!pv().querySelector('h2'));
+    // смена маркера разрывает список
+    ed.setValue('- a\n+ b');
+    check('CM: -/+ — два списка', pv().querySelectorAll('ul').length === 2);
+    ed.setValue('1. a\n2) b');
+    check('CM: 1./2) — два списка', pv().querySelectorAll('ol').length === 2);
+    ed.setValue('1. a\n2. b\n3) c');
+    check('CM: 2. затем 3) — новый ol с start=3', has(/<\/ol>\n<ol start="3">/));
+    // пустой пункт и максимум одна пустая строка в нём
+    ed.setValue('-\n  foo\n');
+    check('CM: пустой пункт с содержимым', has(/<li>foo<\/li>/));
+    ed.setValue('-\n\n  foo\n');
+    check('CM: вторая пустая строка закрывает список', has(/<li><\/li>/) && has(/<p>foo<\/p>/));
+    // пункты одного списка могут иметь разный отступ до 3 пробелов
+    ed.setValue('- foo\n - bar\n  - baz');
+    check('CM: разный отступ пунктов — один список', pv().querySelectorAll('ul').length === 1 && pv().querySelectorAll('li').length === 3);
+    // «* * *» — разрыв, а не пункт списка
+    ed.setValue('- foo\n* * *\n- bar');
+    check('CM: разрыв между списками', has(/<\/ul>\n<hr>\n<ul>/));
+    // setext-подчёркивание внутри цитаты: ленивые строки не создают заголовок
+    ed.setValue('> foo\nbar\n===');
+    check('CM: ленивая строка не делает setext', has(/<p>foo\nbar\n===<\/p>/));
+    ed.setValue('> foo\n> ===');
+    check('CM: прямой setext в цитате работает', has(/<h1>foo<\/h1>/));
+    // определения ссылок: многострочные, заголовок на следующей строке
+    ed.setValue('[foo]:\n/url\n"title"\n\n[foo]');
+    check('CM: многострочное определение ссылки', has(/<a href="\/url"[^>]* title="title">foo<\/a>/));
+    ed.setValue('[foo]: /url "title" ok\n\n[foo]');
+    check('CM: мусор после заголовка ломает определение', has(/"title" ok/));
+    // первое определение выигрывает
+    ed.setValue('[foo]\n\n[foo]: first\n[foo]: second');
+    check('CM: первое определение выигрывает', has(/href="first"/) && !has(/href="second"/));
+    // определение внутри цитаты регистрируется глобально
+    ed.setValue('[foo]\n\n> [foo]: /url');
+    check('CM: определение в цитате глобально', has(/href="\/url"/) && has(/<blockquote>\n<\/blockquote>/));
+    // ссылки не содержат ссылок: внутренняя имеет приоритет
+    ed.setValue('[foo [bar](/uri)](/uri)');
+    check('CM: ссылка внутри ссылки — внешняя literal', has(/\[foo <a href="\/uri"[^>]*>bar<\/a>\]\(\/uri\)/));
+    // код-спан и автоссылка внутри метки не закрывают скобки
+    ed.setValue('[not a `link](/foo`)');
+    check('CM: код-спан в метке', has(/\[not a <code>link\]\(\/foo<\/code>\)/));
+    ed.setValue('[foo<https://example.com/?search=](uri)>');
+    check('CM: автоссылка в метке', has(/<a href="https:\/\/example\.com\/\?search=%5D\(uri\)">/));
+    // табы: структурные позиции раскрываются до таб-стопок
+    ed.setValue('-\t\tfoo');
+    check('CM: табы после маркера', has(/<pre><code>  foo\n<\/code><\/pre>/));
+    ed.setValue('\tfoo');
+    check('CM: таб-отступ = блок кода', has(/<pre><code>foo\n<\/code><\/pre>/));
+    // percent-encoding адресов и снятие экранирований
+    ed.setValue('[link](/url\\bar\\*baz "x")');
+    check('CM: percent-encoding адреса', has(/href="\/url%5Cbar\*baz"/));
+    ed.setValue('[link](\\(foo\\))');
+    check('CM: снятие экранирования адреса', has(/href="\(foo\)"/));
+    // относительные ссылки без схемы валидны
+    ed.setValue('[док](заметка.md)');
+    check('CM: относительная ссылка работает (не-ASCII процент-кодируется)',
+      has(/href="%D0%B7%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B0\.md"/));
+    // опасные схемы по-прежнему блокируются
+    ed.setValue('[x](javascript:alert(1)) и [y](java&#115;cript:alert(2))');
+    check('XSS: javascript: и entity-обфускация не проходят', !has(/<a href="javascript/i) && !has(/<a href="java/));
+    // мягкий перенос по спеке — перевод строки; жёсткий — <br />
+    ed.setValue('foo\\\nbar  \nbaz');
+    check('CM: жёсткие переносы <br />', pv().querySelectorAll('br').length === 2);
+  }
+
+  /* ===== 25. Официальный набор примеров CommonMark 0.31.2 ===== */
+  {
+    // Вендорится из spec.txt (см. npm run spec:fetch). Исключение одно и осознанное:
+    // примеры с сырым HTML в ожидаемом выводе — редактор экранирует HTML (XSS-политика),
+    // спека требует пропускать его как есть. Системные продуктовые отличия
+    // (target/rel у ссылок, loading у картинок) нормализуются.
+    const spec = require('./commonmark-spec.json');
+    const HTML_SECTIONS = new Set(['HTML blocks', 'Raw HTML']);
+    const EXCLUDED = new Set([21, 31, 201, 308, 309, 344, 475, 476, 477, 491, 494, 524, 536, 642, 643]);
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const norm = h => h
+      .replace(/ target="_blank" rel="noopener"/g, '')
+      .replace(/ loading="lazy"/g, '');
+    let passed = 0, failed = [], tested = 0;
+    const t0 = Date.now();
+    for (const ex of spec) {
+      if (HTML_SECTIONS.has(ex.section) || EXCLUDED.has(ex.n)) continue;
+      tested++;
+      let got;
+      try { got = norm(w.MdEditor.parseMarkdown(ex.md)); }
+      catch (e) { got = 'EXCEPTION: ' + e.message; }
+      if (got === ex.html) passed++;
+      else failed.push(ex.n);
+    }
+    check('спека 0.31.2: ' + passed + '/' + tested +
+      ' примеров прошло (провалено: ' + failed.join(',') + ')', failed.length === 0);
+    check('спека 0.31.2: парсинг 652 примеров быстрее 5 с', Date.now() - t0 < 5000);
+    check('спека 0.31.2: парсинг 652 примеров быстрее 5 с', Date.now() - t0 < 5000);
   }
 
   /* ===== Итог ===== */
