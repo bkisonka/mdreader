@@ -197,6 +197,12 @@ the suite from spec.txt.
 - Quote and list nesting is capped at 50 levels — anything deeper renders as flat text; this
   protects the tab from exceptions and hangs on pathological markup.
 
+## Parser CLI
+
+The terminal viewer/filter **md2ansi** (Markdown → ANSI, Rust) — a faithful
+port of this parser, 573/573 on CommonMark 0.31.2 — lives in its own
+`md2ansi` repository (history preserved via `git subtree split`).
+
 ## License
 
 [MIT](LICENSE) © Vitaliy Bondar
