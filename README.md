@@ -145,20 +145,27 @@ ed.destroy();
   code fence, table rows with mismatched column counts (no autofix for the last one).
 - **Mermaid diagrams on canvas:** a `mermaid` fence is drawn as a real picture on a canvas,
   by an own layout engine (a port of the md2ansi engine): flowchart/graph (shapes by their
-  brackets, subgraph frames, cycle edges in side lanes), state diagrams, sequence diagrams
-  (with activations, notes and loop/alt frames), ER and class diagrams, mindmaps, git graphs,
-  pie, timeline, journey, gantt (own calendar math) and info. What fails to parse is printed
-  as the source — never an error. The "⧉ Диаграммы" button switches between the picture and
+  brackets, subgraph frames, cycle edges in side lanes, edge chains in shared layers),
+  state diagrams, sequence diagrams (with activations, notes and loop/alt frames), ER and
+  class diagrams (inheritance, composition, members in blocks), mindmaps, git graphs,
+  pie, timeline, journey, gantt (own calendar math), ZenUML and info. The layout is as
+  roomy as the reference: monospace font, 2U vertical scale, and the gap between layers
+  grows to fit edge-label lines. What fails to parse is printed as the source —
+  never an error. The "⧉ Диаграммы" button switches between the picture and
   the source; the choice is remembered.
 - **LaTeX formulas as SVG:** inline `$…$`, display `$$…$$`, `\(…\)`, `\[…\]` and the
   `math` fence are drawn as vector SVG right in the preview — fractions with a real rule,
-  roots with a drawn radical, matrices, `\sum`/`\lim` with limits above and below,
-  accents, 300+ symbol commands. Delimiter rules follow Pandoc (`mathWith`): `$5 and $10`
-  stays plain text, the formula in the same paragraph still renders. An unparseable formula
-  falls back to its source, never an error. The "∑ Формулы" menu button switches between
-  rendered formulas and the LaTeX source; the choice is remembered. The linter reports
-  unpaired `$` (with the reason: a space before the closer or a digit after it) and unclosed
-  math blocks; autofix appends the closer.
+  roots with a drawn radical and its index under the bar, stretchable brackets sized to
+  their content (`\left…\right` and environment delimiters), `cases`/`substack` with
+  TeX-style left-aligned columns, matrices with environment delimiters, `\sum`/`\lim`
+  with limits above and below, accents, 360+ symbol commands. Delimiter rules follow
+  Pandoc (`mathWith`): `$5 and $10` stays plain text, the formula in the same paragraph
+  still renders. A blank line inside a `$$` block splits it into separate formulas;
+  an unclosed block interrupted by a paragraph does not swallow the following text.
+  An unparseable formula falls back to its source, never an error. The "∑ Формулы"
+  menu button switches between rendered formulas and the LaTeX source; the choice is
+  remembered. The linter reports unpaired `$` (with the reason: a space before the
+  closer or a digit after it) and unclosed math blocks; autofix appends the closer.
 - **Syntax highlighting:** code blocks with a recognized language get keywords, strings,
   comments and numbers colored: rust, javascript/typescript, python, shell, go, c/c++, json;
   an unrecognized info string falls back to a generic mode (`//` and `#` comments, quotes,
@@ -173,8 +180,10 @@ ed.destroy();
   a horizontal strip and the floating ⇄ button toggles editor/preview.
 - **Synchronized scrolling:** the editor and the preview scroll together. The parser tags each
   block with its source line; scrolling either pane aligns the other by those anchors, with
-  linear interpolation between neighboring blocks. Editor at the top or the bottom of the
-  document puts the preview at the same edge. Sync is off in view mode and on the stacked
+  linear interpolation between neighboring blocks. Soft-wrapped lines do not desync it: the
+  editor-side position is computed from the real vertical bounds of every source line,
+  wrapping included, rather than from the text-row height. Editor at the top or the bottom of
+  the document puts the preview at the same edge. Sync is off in view mode and on the stacked
   narrow-screen layout (there is only one visible pane).
 - **Text direction (RTL):** the "Direction" button switches the document between left-to-right
   and right-to-left — the editor pane and the whole preview follow, tables and lists mirror
