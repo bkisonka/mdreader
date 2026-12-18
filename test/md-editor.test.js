@@ -980,6 +980,33 @@ async function main() {
     let svgs = pv.querySelectorAll('svg.md-math-svg');
     check('формулы: инлайн-SVG в превью с текстом x', svgs.length === 2 && svgs[0].querySelector('text').textContent === 'x');
     check('формулы: выключная в центрирующем блоке', !!pv.querySelector('div.md-math-block svg'));
+
+    /* --- регрессии по галереям md2ansi (formulas.md / diagrams.ru.md) --- */
+    // \end{env} закрывает таблицу: хвост формулы не втащить в последнюю ячейку
+    const mx = w.MdEditor.mathLayoutBox('\\begin{pmatrix} a_{11} & a_{12} \\\\ a_{21} & a_{22} \\end{pmatrix}, \\qquad \\det A = ad - bc', 16);
+    const tx = mx.ops.filter(o => o.op === 't');
+    const colOf = s => tx.filter(o => o.s === s).map(o => o.x);
+    check('формулы: колонки матрицы выровнены', Math.abs(colOf('11')[0] - colOf('21')[0]) < 0.5 && Math.abs(colOf('12')[0] - colOf('22')[0]) < 0.5);
+    const detY = tx.find(o => o.s === 'det').y;
+    check('формулы: det A вне таблицы на базовой линии', Math.abs(detY) < 0.5);
+    // \to из мульти-именной ветки таблицы символов
+    check('формулы: \\to — стрелка', w.MdEditor.mathLayoutBox('\\lim_{x \\to \\infty} x', 16).ops.some(o => o.op === 't' && o.s === '→'));
+    // пустая строка внутри $$-блока делит его на отдельные формулы
+    const split = md('$$\na = 1\n\nb = 2\n$$', true);
+    check('формулы: пустая строка в блоке — две формулы', (split.match(/MD-MATH/g) || []).length === 4);
+    // pmatrix несёт свои скобки, cases — свою
+    check('формулы: pmatrix со скобками', (() => { const b = w.MdEditor.mathLayoutBox('\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', 16); const g = b.ops.filter(o => o.op === 't').map(o => o.s); return g.includes('(') && g.includes(')'); })());
+    check('формулы: cases с фигурной скобкой', (() => { const b = w.MdEditor.mathLayoutBox('X = \\begin{cases} a & b \\\\ c & d \\end{cases}', 16); return b.ops.some(o => o.op === 't' && o.s === '{'); })());
+    // многострочная подпись ребра не налезает на узел и не режется канвой
+    const lb = w.MdEditor.diagramScene('flowchart TD\n    A[Начало] -->|одно два три четыре пять шесть семь восемь| B[Конец]');
+    check('диаграммы: подпись в границах канвы', lb.scene.texts.every(t => t.x >= 0 && t.x <= lb.scene.w && t.y >= 0 && t.y <= lb.scene.h));
+    const nodeY = lb.scene.texts.filter(t => t.s === 'Начало')[0].y;
+    const labY = lb.scene.texts.filter(t => t.s.includes('шесть'))[0].y;
+    check('диаграммы: подпись не на узле', Math.abs(nodeY - labY) > 1.5);
+    // $$-строка, закрывающая пару из абзаца, — его строка (порт closes_open_display)
+    check('формулы: $$ закрывает пару абзаца', md('Text before.\n$$\\frac{a}{b}\n$$\nText after.', true).includes('<p>Text after.</p>'));
+
+
     /* --- тумблер: исходник вместо рисунка --- */
     ed.toggleMath();
     pv = el.shadowRoot.querySelector('.md-preview-content');
@@ -1040,7 +1067,7 @@ async function main() {
       if (r && r.scene && r.scene.w > 0 && r.scene.h > 0) ok++;
       else failedTypes.push(name);
     }
-    check('диаграммы: 12 типов дают сцену (' + ok + '/12' + (failedTypes.length ? '; упало: ' + failedTypes.join(',') : '') + ')', ok === 12);
+    check('диаграммы: все типы дают сцену (' + ok + '/' + Object.keys(cases).length + (failedTypes.length ? '; упало: ' + failedTypes.join(',') : '') + ')', ok === Object.keys(cases).length);
     /* --- содержание сцены flowchart --- */
     const flow = w.MdEditor.diagramScene(cases.flowchart).scene;
     check('диаграммы: узлы прямоугольник и ромб', flow.items.some(i => i.op === 'rect') && flow.items.some(i => i.op === 'poly'));
@@ -1074,6 +1101,15 @@ async function main() {
     tmp.appendChild(frag.cloneNode(true));
     const dd = tmp.querySelector('md-diagram');
     check('диаграммы: data-src жив, чужое снято', dd && dd.getAttribute('data-src') === 'ok' && !dd.hasAttribute('data-evil') && !dd.hasAttribute('onclick'));
+    /* --- конструкции из галереи md2ansi --- */
+    check('диаграммы: @{ shape } синтаксис', !!w.MdEditor.diagramScene('flowchart LR\n    n@{ shape: stadium, label: "Новая" } --> m((OK))'));
+    check('диаграммы: A & B --> C & D', !!w.MdEditor.diagramScene('flowchart TD\n    A & B --> C & D'));
+    const comp = w.MdEditor.diagramScene('stateDiagram-v2\n    [*] --> Still\n    state Active {\n        [*] --> Idle\n        Idle --> Busy : work\n    }\n    Still --> Active : start');
+    check('диаграммы: композитное состояние — рамка и представитель', !!comp && comp.scene.items.some(i => i.op === 'rect' && i.dash));
+    check('диаграммы: Note over A,B с запятой', !!w.MdEditor.diagramScene('sequenceDiagram\n    A->>+B: Раз\n    B-->>-A: Два\n    Note over A,B: Итог'));
+    check('диаграммы: branch переключает ветку, merge с id', !!w.MdEditor.diagramScene('gitGraph\n    commit id: "A"\n    branch dev\n    commit id: "B"\n    checkout main\n    merge dev id: "M"\n    commit'));
+    check('диаграммы: отрицательный pie — исходник (как в галерее)', w.MdEditor.diagramScene('pie title П\n    "Собаки" : -386') === null);
+
     /* --- классDef/style пропускаются --- */
     const styled = w.MdEditor.diagramScene('flowchart TD\n    A --> B\n    classDef red fill:#f99;\n    style A color:red');
     check('диаграммы: classDef/style не роняют разбор', !!styled);

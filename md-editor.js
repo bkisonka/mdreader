@@ -1031,10 +1031,17 @@ function parseBlocks(lines, opts){
         if (!closed) opts.ctx.unclosedMath.push(opts.ctx.origin[openIdx]);
       }
       if (opts.collect) continue;
-      frags.push(withLine(renderHooks && renderHooks.math
-        ? '<MD-MATH data-src="' + encAttr(encodeURIComponent(content.replace(/\n$/, ''))) + '" data-display="1"></MD-MATH>\n'
-        : '<pre><code class="language-math">' + escText(content) + '</code></pre>\n',
-        srcLineAttr(opts, openIdx)));
+      if (renderHooks && renderHooks.math) {
+        // пустая строка внутри блока делит его на отдельные формулы
+        // (порт split_formulas: каждая рисуется своей картинкой)
+        const parts = content.replace(/\n$/, '').split(/\n[ \t]*\n/).filter(p => p.trim());
+        const ph = parts.map(p =>
+          '<MD-MATH data-src="' + encAttr(encodeURIComponent(p)) + '" data-display="1"></MD-MATH>'
+        ).join('\n');
+        frags.push(withLine(ph + '\n', srcLineAttr(opts, openIdx)));
+      } else {
+        frags.push(withLine('<pre><code class="language-math">' + escText(content) + '</code></pre>\n', srcLineAttr(opts, openIdx)));
+      }
       continue;
     }
 
@@ -1156,7 +1163,30 @@ function parseBlocks(lines, opts){
       if (isBlankLine(l)) break;
       const lazy = l.startsWith(LAZY_MARK);
       if (buf.length && !lazy && /^ {0,3}(=+|-+)[ \t]*$/.test(l)) { setext = l.trim()[0] === '=' ? 1 : 2; setextLine = i; break; }
-      if (buf.length && !lazy && interruptsParagraph(l, nextEx())) break;
+      if (buf.length && !lazy && interruptsParagraph(l, nextEx())) {
+        // одинокая $$, закрывающая пару, открытую строками абзаца выше, —
+        // его строка, а не открыватель нового блока
+        if (displayPairClosed(buf.join('\n') + '\n' + paraLine(l))) {
+          buf.push(paraLine(l));
+          nextExCache = null;
+          i++;
+          continue;
+        }
+        // открытый $$…/\[…: обычный прерыватель между открывателем и
+        // закрывающей не рвёт блок, если пара подтверждается дальше (до
+        // пустой строки); самостоятельные блоки — забор, голая $$,
+        // однострочная $$x$$ — рвут абзац как раньше
+        if (!fenceAt(l) && !mathOpenAt(l) && !mathCloseLine(l)) {
+          const end = displayPairEnd(buf, 0, i, lines);
+          if (end !== -1) {
+            for (let k = i; k <= end; k++) buf.push(paraLine(expandTabs(lines[k])));
+            nextExCache = null;
+            i = end + 1;
+            continue;
+          }
+        }
+        break;
+      }
       // ведущие пробелы строк-продолжений — блочный отступ, в текст не попадают
       buf.push(l.replace(LAZY_MARK, '').replace(/^[ \t]+/, ''));
       nextExCache = null;
@@ -1587,6 +1617,62 @@ function bracketSpan(raw, i){
     j += 2;
   }
   return null;
+}
+
+// Закрыта ли выключная пара ровно в конце текста (порт display_pair_closed):
+// тем же сканом, что и сам рендер — «абзац, перенос, строка $$» кончается
+// закрытой парой
+function displayPairClosed(raw){
+  let i = 0;
+  let lastEnd = -1;
+  while (i < raw.length) {
+    const c = raw[i];
+    if (c === '\\' && i + 1 < raw.length) {
+      const sp = bracketSpan(raw, i);
+      if (sp) { lastEnd = sp.end; i = sp.end; continue; }
+      i += 2; continue;
+    }
+    if (c === '`') {
+      let rn = 0;
+      while (raw[i + rn] === '`') rn++;
+      const ce = codeSpanClose(raw, i + rn, rn);
+      i = ce !== -1 ? ce + rn : i + rn;
+      continue;
+    }
+    if (c === '<') {
+      const m = AUTOLINK_URL_RE.exec(raw.slice(i)) || AUTOLINK_MAIL_RE.exec(raw.slice(i));
+      i += m ? m[0].length : 1;
+      continue;
+    }
+    if (c === '$') {
+      let run = 0;
+      while (raw[i + run] === '$') run++;
+      if (run > 2) { i += run; continue; }
+      const sp = mathSpan(raw, i, run);
+      if (sp.kind === 'closed') { lastEnd = sp.end; i = sp.end; continue; }
+      i += sp.kind === 'refused' ? run : (sp.end - i);
+      continue;
+    }
+    i++;
+  }
+  return lastEnd === raw.length;
+}
+// Строка абзаца: без метки ленивой строки и блочного отступа
+function paraLine(l){
+  return l.startsWith(LAZY_MARK) ? l.slice(LAZY_MARK.length) : l.replace(/^[ \t]+/, '');
+}
+// Абзац с открытым разделителем $$…/\[…: прерыватель между открывателем и
+// закрывающей не рвёт блок, если пара подтверждается дальше — до пустой
+// строки. Возвращает строку lines, на которой пара закрылась, или -1
+function displayPairEnd(buf, scanFrom, from, lines){
+  let joined = buf.slice(scanFrom).join('\n');
+  for (let j = from; j < lines.length; j++) {
+    const l = expandTabs(lines[j]);
+    if (isBlankLine(l)) return -1; // через пустую строку пара не тянется
+    joined += (joined ? '\n' : '') + paraLine(l);
+    if (displayPairClosed(joined)) return j;
+  }
+  return -1;
 }
 
 /* --- Блоки формул ($$ и \[): по смыслу — код-фенс (порт blocks.rs) --- */
@@ -2061,7 +2147,9 @@ MathParser.prototype.gridWith = function(stop){
     if (!t) break;
     if (t.t === 'amp') { row.push(cell.splice(0, cell.length)); continue; }
     if (t.t === 'newline') { row.push(cell.splice(0, cell.length)); rows.push(row.splice(0, row.length)); continue; }
-    if (t.t === 'cmd' && t.name === 'end' && this.begins > 0) { this.envName(); continue; }
+    // парный \end{env}: имя потребляется, таблица закрыта — выход
+    // (в эталоне ветка проваливается к break, в отличие от висячего \end)
+    if (t.t === 'cmd' && t.name === 'end' && this.begins > 0) { this.envName(); break; }
     if (t.t === 'cmd' && (t.name === 'end' || t.name === 'right')) { stray(t); continue; }
     break;
   }
@@ -2259,27 +2347,29 @@ const MATH_SYMBOLS = {
 "bigcup":["\u22c3","OpLim"], "bigcap":["\u22c2","OpLim"], "bigoplus":["\u2a01","OpLim"],
 "bigotimes":["\u2a02","OpLim"], "bigodot":["\u2a00","OpLim"], "biguplus":["\u2a04","OpLim"],
 "bigsqcup":["\u2a06","OpLim"], "bigvee":["\u22c1","OpLim"], "bigwedge":["\u22c0","OpLim"],
-"smallint":["\u222b","Op"], "intop":["\u222b","OpLim"], "iint":["\u222c","Op"],
-"iiint":["\u222d","Op"], "oint":["\u222e","Op"], "oiint":["\u222f","Op"],
-"oiiint":["\u2230","Op"], "sin":["sin","Op"], "cos":["cos","Op"],
-"tan":["tan","Op"], "cot":["cot","Op"], "sec":["sec","Op"],
-"csc":["csc","Op"], "arcsin":["arcsin","Op"], "arccos":["arccos","Op"],
-"arctan":["arctan","Op"], "sinh":["sinh","Op"], "cosh":["cosh","Op"],
-"tanh":["tanh","Op"], "coth":["coth","Op"], "log":["log","Op"],
-"ln":["ln","Op"], "lg":["lg","Op"], "exp":["exp","Op"],
-"det":["det","OpLim"], "sgn":["sgn","Op"], "dim":["dim","Op"],
-"ker":["ker","Op"], "deg":["deg","Op"], "gcd":["gcd","OpLim"],
-"lcm":["lcm","Op"], "hom":["hom","Op"], "arg":["arg","Op"],
-"Pr":["Pr","OpLim"], "lim":["lim","OpLim"], "limsup":["lim sup","OpLim"],
-"liminf":["lim inf","OpLim"], "max":["max","OpLim"], "min":["min","OpLim"],
-"sup":["sup","OpLim"], "inf":["inf","OpLim"], "argmax":["arg max","OpLim"],
-"argmin":["arg min","OpLim"], "pm":["\u00b1","Bin"], "mp":["\u2213","Bin"],
-"times":["\u00d7","Bin"], "div":["\u00f7","Bin"], "ast":["\u2217","Bin"],
-"star":["\u22c6","Bin"], "circ":["\u2218","Bin"], "bullet":["\u2022","Bin"],
-"cdot":["\u00b7","Bin"], "cap":["\u2229","Bin"], "cup":["\u222a","Bin"],
-"uplus":["\u228e","Bin"], "sqcap":["\u2293","Bin"], "sqcup":["\u2294","Bin"],
-"lor":["\u2228","Bin"], "land":["\u2227","Bin"], "smallsetminus":["\u2216","Bin"],
-"wr":["\u2240","Bin"], "diamond":["\u22c4","Bin"], "varbigtriangleup":["\u25b3","Bin"],
+"int":["\u222b","Op"], "smallint":["\u222b","Op"], "intop":["\u222b","OpLim"],
+"iint":["\u222c","Op"], "iiint":["\u222d","Op"], "oint":["\u222e","Op"],
+"oiint":["\u222f","Op"], "oiiint":["\u2230","Op"], "sin":["sin","Op"],
+"cos":["cos","Op"], "tan":["tan","Op"], "cot":["cot","Op"],
+"sec":["sec","Op"], "csc":["csc","Op"], "arcsin":["arcsin","Op"],
+"arccos":["arccos","Op"], "arctan":["arctan","Op"], "sinh":["sinh","Op"],
+"cosh":["cosh","Op"], "tanh":["tanh","Op"], "coth":["coth","Op"],
+"log":["log","Op"], "ln":["ln","Op"], "lg":["lg","Op"],
+"exp":["exp","Op"], "det":["det","OpLim"], "sgn":["sgn","Op"],
+"dim":["dim","Op"], "ker":["ker","Op"], "deg":["deg","Op"],
+"gcd":["gcd","OpLim"], "lcm":["lcm","Op"], "hom":["hom","Op"],
+"arg":["arg","Op"], "Pr":["Pr","OpLim"], "lim":["lim","OpLim"],
+"limsup":["lim sup","OpLim"], "liminf":["lim inf","OpLim"], "max":["max","OpLim"],
+"min":["min","OpLim"], "sup":["sup","OpLim"], "inf":["inf","OpLim"],
+"argmax":["arg max","OpLim"], "argmin":["arg min","OpLim"], "pm":["\u00b1","Bin"],
+"mp":["\u2213","Bin"], "times":["\u00d7","Bin"], "div":["\u00f7","Bin"],
+"ast":["\u2217","Bin"], "star":["\u22c6","Bin"], "circ":["\u2218","Bin"],
+"bullet":["\u2022","Bin"], "cdot":["\u00b7","Bin"], "cap":["\u2229","Bin"],
+"cup":["\u222a","Bin"], "uplus":["\u228e","Bin"], "sqcap":["\u2293","Bin"],
+"sqcup":["\u2294","Bin"], "vee":["\u2228","Bin"], "lor":["\u2228","Bin"],
+"wedge":["\u2227","Bin"], "land":["\u2227","Bin"], "setminus":["\u2216","Bin"],
+"smallsetminus":["\u2216","Bin"], "wr":["\u2240","Bin"], "diamond":["\u22c4","Bin"],
+"bigtriangleup":["\u25b3","Bin"], "varbigtriangleup":["\u25b3","Bin"], "bigtriangledown":["\u25bd","Bin"],
 "varbigtriangledown":["\u25bd","Bin"], "triangleleft":["\u25c3","Bin"], "triangleright":["\u25b9","Bin"],
 "lhd":["\u22b2","Bin"], "rhd":["\u22b3","Bin"], "vartriangleleft":["\u22b2","Bin"],
 "vartriangleright":["\u22b3","Bin"], "boxplus":["\u229e","Bin"], "boxminus":["\u229f","Bin"],
@@ -2289,12 +2379,15 @@ const MATH_SYMBOLS = {
 "bigcirc":["\u25cb","Bin"], "dagger":["\u2020","Bin"], "ddagger":["\u2021","Bin"],
 "amalg":["\u2a3f","Bin"], "*":["\u2217","Bin"], "owns":["\u220b","Rel"],
 "sqsubset":["\u228f","Rel"], "sqsupset":["\u2290","Rel"], "Doteq":["\u2252","Rel"],
-"leadsto":["\u21dd","Rel"], "longleftrightarrow":["\u27f7","Rel"], "nleftrightarrow":["\u21ae","Rel"],
-"rightsquigarrow":["\u219d","Rel"], "leftrightsquigarrow":["\u21ad","Rel"], "twoheadrightarrow":["\u21a0","Rel"],
-"dashrightarrow":["\u21e2","Rel"], "dashleftarrow":["\u21e0","Rel"], "multimap":["\u22b8","Rel"],
-"restriction":["\u21be","Rel"], "upharpoonleft":["\u21bf","Rel"], "downharpoonright":["\u21c2","Rel"],
-"downharpoonleft":["\u21c3","Rel"], "unlhd":["\u22b4","Rel"], "unrhd":["\u22b5","Rel"],
-"leqslant":["\u2264","Rel"], "geqslant":["\u2265","Rel"], "ne":["\u2260","Rel"],
+"Leadsto":["\u21dd","Rel"], "leadsto":["\u21dd","Rel"], "longleftrightarrow":["\u27f7","Rel"],
+"nleftrightarrow":["\u21ae","Rel"], "rightsquigarrow":["\u219d","Rel"], "leftrightsquigarrow":["\u21ad","Rel"],
+"twoheadrightarrow":["\u21a0","Rel"], "dashrightarrow":["\u21e2","Rel"], "dashleftarrow":["\u21e0","Rel"],
+"multimap":["\u22b8","Rel"], "upharpoonright":["\u21be","Rel"], "restriction":["\u21be","Rel"],
+"upharpoonleft":["\u21bf","Rel"], "downharpoonright":["\u21c2","Rel"], "downharpoonleft":["\u21c3","Rel"],
+"vartrianglelefteq":["\u22b4","Rel"], "unlhd":["\u22b4","Rel"], "vartrianglerighteq":["\u22b5","Rel"],
+"unrhd":["\u22b5","Rel"], "leq":["\u2264","Rel"], "le":["\u2264","Rel"],
+"leqslant":["\u2264","Rel"], "geq":["\u2265","Rel"], "ge":["\u2265","Rel"],
+"geqslant":["\u2265","Rel"], "neq":["\u2260","Rel"], "ne":["\u2260","Rel"],
 "equiv":["\u2261","Rel"], "sim":["\u223c","Rel"], "simeq":["\u2243","Rel"],
 "approx":["\u2248","Rel"], "cong":["\u2245","Rel"], "propto":["\u221d","Rel"],
 "ll":["\u226a","Rel"], "gg":["\u226b","Rel"], "subset":["\u2282","Rel"],
@@ -2302,20 +2395,25 @@ const MATH_SYMBOLS = {
 "subsetneq":["\u228a","Rel"], "supsetneq":["\u228b","Rel"], "in":["\u2208","Rel"],
 "ni":["\u220b","Rel"], "notin":["\u2209","Rel"], "prec":["\u227a","Rel"],
 "succ":["\u227b","Rel"], "preceq":["\u2aaf","Rel"], "succeq":["\u2ab0","Rel"],
-"parallel":["\u2225","Rel"], "bot":["\u22a5","Rel"], "mid":["\u2223","Rel"],
-"nmid":["\u2224","Rel"], "vDash":["\u22a8","Rel"], "vdash":["\u22a2","Rel"],
-"dashv":["\u22a3","Rel"], "asymp":["\u224d","Rel"], "doteq":["\u2250","Rel"],
-"triangleq":["\u225c","Rel"], "leqq":["\u2266","Rel"], "geqq":["\u2267","Rel"],
-"lneq":["\u2268","Rel"], "gneq":["\u2269","Rel"], "nless":["\u226e","Rel"],
-"ngtr":["\u226f","Rel"], "nleq":["\u2270","Rel"], "ngeq":["\u2271","Rel"],
-"nsubseteq":["\u2288","Rel"], "nsupseteq":["\u2289","Rel"], "sqsubseteq":["\u2291","Rel"],
-"sqsupseteq":["\u2292","Rel"], "smile":["\u2323","Rel"], "frown":["\u2322","Rel"],
-"Join":["\u22c8","Rel"], "lesssim":["\u2272","Rel"], "gtrsim":["\u2273","Rel"],
-"lesseqgtr":["\u2276","Rel"], "gtreqless":["\u2277","Rel"], "therefore":["\u2234","Rel"],
-"because":["\u2235","Rel"], "varpropto":["\u221d","Rel"], "longrightarrow":["\u2192","Rel"],
+"parallel":["\u2225","Rel"], "perp":["\u22a5","Rel"], "bot":["\u22a5","Rel"],
+"mid":["\u2223","Rel"], "nmid":["\u2224","Rel"], "models":["\u22a8","Rel"],
+"vDash":["\u22a8","Rel"], "vdash":["\u22a2","Rel"], "dashv":["\u22a3","Rel"],
+"asymp":["\u224d","Rel"], "doteq":["\u2250","Rel"], "triangleq":["\u225c","Rel"],
+"leqq":["\u2266","Rel"], "geqq":["\u2267","Rel"], "lneqq":["\u2268","Rel"],
+"lneq":["\u2268","Rel"], "gneqq":["\u2269","Rel"], "gneq":["\u2269","Rel"],
+"nless":["\u226e","Rel"], "ngtr":["\u226f","Rel"], "nleq":["\u2270","Rel"],
+"ngeq":["\u2271","Rel"], "nsubseteq":["\u2288","Rel"], "nsupseteq":["\u2289","Rel"],
+"sqsubseteq":["\u2291","Rel"], "sqsupseteq":["\u2292","Rel"], "smile":["\u2323","Rel"],
+"frown":["\u2322","Rel"], "bowtie":["\u22c8","Rel"], "Join":["\u22c8","Rel"],
+"lesssim":["\u2272","Rel"], "gtrsim":["\u2273","Rel"], "lesseqgtr":["\u2276","Rel"],
+"gtreqless":["\u2277","Rel"], "therefore":["\u2234","Rel"], "because":["\u2235","Rel"],
+"varpropto":["\u221d","Rel"], "to":["\u2192","Rel"], "rightarrow":["\u2192","Rel"],
+"longrightarrow":["\u2192","Rel"], "gets":["\u2190","Rel"], "leftarrow":["\u2190","Rel"],
 "longleftarrow":["\u2190","Rel"], "mapsto":["\u21a6","Rel"], "longmapsto":["\u27fc","Rel"],
 "hookrightarrow":["\u21aa","Rel"], "hookleftarrow":["\u21a9","Rel"], "leftrightarrow":["\u2194","Rel"],
-"iff":["\u21d4","Rel"], "implies":["\u21d2","Rel"], "impliedby":["\u21d0","Rel"],
+"Leftrightarrow":["\u21d4","Rel"], "Longleftrightarrow":["\u21d4","Rel"], "iff":["\u21d4","Rel"],
+"Rightarrow":["\u21d2","Rel"], "Longrightarrow":["\u21d2","Rel"], "implies":["\u21d2","Rel"],
+"Leftarrow":["\u21d0","Rel"], "Longleftarrow":["\u21d0","Rel"], "impliedby":["\u21d0","Rel"],
 "uparrow":["\u2191","Rel"], "downarrow":["\u2193","Rel"], "updownarrow":["\u2195","Rel"],
 "Uparrow":["\u21d1","Rel"], "Downarrow":["\u21d3","Rel"], "Updownarrow":["\u21d5","Rel"],
 "nearrow":["\u2197","Rel"], "searrow":["\u2198","Rel"], "swarrow":["\u2199","Rel"],
@@ -2328,20 +2426,24 @@ const MATH_SYMBOLS = {
 "gimel":["\u2137","Ord"], "daleth":["\u2138","Ord"], "wp":["\u2118","Ord"],
 "prime":["\u2032","Ord"], "dprime":["\u2033","Ord"], "tprime":["\u2034","Ord"],
 "backprime":["\u2035","Ord"], "backdprime":["\u2036","Ord"], "backtrprime":["\u2037","Ord"],
+"emptyset":["\u2205","Ord"], "varnothing":["\u2205","Ord"], "revemptyset":["\u2205","Ord"],
 "vanothing":["\u2205","Ord"], "circledR":["\u00ae","Ord"], "forall":["\u2200","Ord"],
-"exists":["\u2203","Ord"], "nexists":["\u2204","Ord"], "lnot":["\u00ac","Ord"],
-"top":["\u22a4","Ord"], "angle":["\u2220","Ord"], "measuredangle":["\u2221","Ord"],
-"triangle":["\u25b3","Ord"], "Box":["\u25a1","Ord"], "blacksquare":["\u25a0","Ord"],
-"blacktriangle":["\u25b2","Ord"], "blacktriangledown":["\u25bc","Ord"], "lozenge":["\u25ca","Ord"],
-"Diamond":["\u25c7","Ord"], "diamondsuit":["\u2662","Ord"], "clubsuit":["\u2663","Ord"],
-"heartsuit":["\u2665","Ord"], "spadesuit":["\u2660","Ord"], "flat":["\u266d","Ord"],
-"natural":["\u266e","Ord"], "sharp":["\u266f","Ord"], "S":["\u00a7","Ord"],
-"P":["\u00b6","Ord"], "copyright":["\u00a9","Ord"], "pounds":["\u00a3","Ord"],
-"euro":["\u20ac","Ord"], "yen":["\u00a5","Ord"], "checkmark":["\u2713","Ord"],
+"exists":["\u2203","Ord"], "nexists":["\u2204","Ord"], "neg":["\u00ac","Ord"],
+"lnot":["\u00ac","Ord"], "top":["\u22a4","Ord"], "angle":["\u2220","Ord"],
+"measuredangle":["\u2221","Ord"], "triangle":["\u25b3","Ord"], "square":["\u25a1","Ord"],
+"Box":["\u25a1","Ord"], "blacksquare":["\u25a0","Ord"], "blacktriangle":["\u25b2","Ord"],
+"blacktriangledown":["\u25bc","Ord"], "lozenge":["\u25ca","Ord"], "Diamond":["\u25c7","Ord"],
+"diamondsuit":["\u2662","Ord"], "clubsuit":["\u2663","Ord"], "heartsuit":["\u2665","Ord"],
+"spadesuit":["\u2660","Ord"], "flat":["\u266d","Ord"], "natural":["\u266e","Ord"],
+"sharp":["\u266f","Ord"], "S":["\u00a7","Ord"], "P":["\u00b6","Ord"],
+"copyright":["\u00a9","Ord"], "pounds":["\u00a3","Ord"], "euro":["\u20ac","Ord"],
+"yen":["\u00a5","Ord"], "checkmark":["\u2713","Ord"], "backslash":["\\\\","Ord"],
 "textbackslash":["\\\\","Ord"], "mathdollar":["$","Ord"], "mathsection":["\u00a7","Ord"],
 "mathparagraph":["\u00b6","Ord"], "mathsterling":["\u00a3","Ord"], "mathunderscore":["_","Ord"],
 "degree":["\u00b0","Ord"], "complement":["\u2201","Ord"], "mho":["\u2127","Ord"],
-"dotsi":["\u22ef","Ord"], "dotso":["\u2026","Ord"], "vdots":["\u22ee","Ord"],
+"cdots":["\u22ef","Ord"], "dotsb":["\u22ef","Ord"], "dotsm":["\u22ef","Ord"],
+"dotsi":["\u22ef","Ord"], "ldots":["\u2026","Ord"], "dots":["\u2026","Ord"],
+"dotsc":["\u2026","Ord"], "dotso":["\u2026","Ord"], "vdots":["\u22ee","Ord"],
 "ddots":["\u22f1","Ord"], "iddots":["\u22f0","Ord"], "langle":["\u27e8","Open"],
 "rangle":["\u27e9","Close"], "lceil":["\u2308","Open"], "rceil":["\u2309","Close"],
 "lfloor":["\u230a","Open"], "rfloor":["\u230b","Close"], "{":["{","Open"],
@@ -2349,6 +2451,7 @@ const MATH_SYMBOLS = {
 "Vert":["\u2016","Ord"], "lbrace":["{","Open"], "rbrace":["}","Close"],
 "lbrack":["[","Open"], "rbrack":["]","Close"], "colon":[":","Punct"],
 };
+
 
 
 /* ===== Формулы: раскладка AST → SVG =====
@@ -2465,7 +2568,12 @@ function layoutNode(n, fs){
     case 'binom': return layoutSurround(layoutFrac(n.num, n.den, fs, false), '(', ')', fs);
     case 'sqrt': return layoutSqrt(n, fs);
     case 'delim': return layoutSurround(layoutNode(n.inner, fs), n.left, n.right, fs);
-    case 'table': return layoutTable(n, fs);
+    case 'table': {
+      const tb = layoutTable(n, fs);
+      // окружение приносит свои скобки: pmatrix/bmatrix/vmatrix/cases
+      const d = mathEnvDelims(n.env);
+      return layoutSurround(tb, d[0], d[1], fs);
+    }
     case 'accent': return layoutAccent(n, fs);
     case 'line': return layoutLine(n, fs);
     default: return { w: 0, asc: 0, desc: 0, ops: [] };
@@ -3105,9 +3213,22 @@ function diagLayout(flow, dir){
     for (const id of ranks[r]) if (items[id].node !== -1) h = Math.max(h, mainSize(items[id].node));
     rankH.push(h);
   }
+  // зазор под слоем вмещает подписи его исходящих рёбер (порт label_room)
+  const gapExtra = [];
+  for (let r = 0; r < ranks.length; r++) gapExtra.push(0);
+  for (let ei = 0; ei < flow.edges.length; ei++) {
+    if (back[ei]) continue;
+    const e = flow.edges[ei];
+    const r = rank[e.from];
+    const need = edgeLines[ei].length + 1;
+    if (need > gapExtra[r]) gapExtra[r] = need;
+  }
   const rankTop = [];
   let yy = 0;
-  for (let r = 0; r < ranks.length; r++) { rankTop.push(yy); yy += rankH[r] + DIAG_RANK_GAP; }
+  for (let r = 0; r < ranks.length; r++) {
+    rankTop.push(yy);
+    yy += rankH[r] + DIAG_RANK_GAP + gapExtra[r];
+  }
   const mainLen = Math.max(1, yy - DIAG_RANK_GAP);
 
   // --- полосы рёбер циклов: за правым краем ---
@@ -3288,12 +3409,15 @@ function diagLayout(flow, dir){
     // карточности ER — текст у концов
     if (e.fromCard) scene.text(pts[0][0] + (pts[1][0] - pts[0][0]) * 0.12, pts[0][1] + (pts[1][1] - pts[0][1]) * 0.12 - 0.4, e.fromCard, { dim: true });
     if (e.toCard) scene.text(pts[pts.length - 1][0] + (pts[pts.length - 2][0] - pts[pts.length - 1][0]) * 0.12, pts[pts.length - 1][1] + (pts[pts.length - 2][1] - pts[pts.length - 1][1]) * 0.12 - 0.4, e.toCard, { dim: true });
-    // подпись ребра — над серединой пути
+    // подпись ребра — стопкой строк с центром в середине пути, в границах канвы
     if (e.label) {
       const k = Math.floor(pts.length / 2);
       const mid = pts.length % 2 ? pts[k] : [(pts[k - 1][0] + pts[k][0]) / 2, (pts[k - 1][1] + pts[k][1]) / 2];
-      for (let li = 0; li < edgeLines[ei].length; li++)
-        scene.text(mid[0], mid[1] - 0.4 - (edgeLines[ei].length - 1 - li) * 0.9, edgeLines[ei][li], { dim: true });
+      const n2 = edgeLines[ei].length;
+      const widest2 = diagWidest(edgeLines[ei]);
+      const lx = Math.max(widest2 / 2 + 0.5, Math.min(scene.w - widest2 / 2 - 0.5, mid[0]));
+      for (let li = 0; li < n2; li++)
+        scene.text(lx, mid[1] + (li - (n2 - 1) / 2) * 0.95, edgeLines[ei][li], { dim: true });
     }
   }
   // узлы: контур + подпись
@@ -3346,8 +3470,21 @@ const DIAG_NODE_SHAPES = [
   ['((', '))', 'circle'], ['{{', '}}', 'hexagon'],
   ['{', '}', 'decision'], ['[', ']', 'rect'], ['(', ')', 'rounded'],
 ];
+const DIAG_AT_SHAPES = {
+  square: 'rect', rect: 'rect', rounded: 'rounded', round: 'rounded', stadium: 'stadium',
+  subroutine: 'subroutine', cylinder: 'cylinder', cylindrical: 'cylinder', database: 'cylinder',
+  circle: 'circle', hexagon: 'hexagon', diamond: 'decision', rhombus: 'decision', decision: 'decision',
+};
 function diagFlowNodeRef(s){
   s = s.trim();
+  // новый синтаксис mermaid: id@{ shape: stadium, label: "…" }
+  const at = /^([A-Za-z0-9_\u0400-\u04FF-]+)@\{\s*shape:\s*(\w+)\s*(?:,\s*label:\s*("((?:[^"\\]|\\.)*)"|(\w+)))?\s*\}$/.exec(s);
+  if (at) {
+    const shape = DIAG_AT_SHAPES[at[2]];
+    if (!shape) return null;
+    const label = at[4] !== undefined ? at[4] : (at[5] || at[1]);
+    return { id: at[1], label: diagStripBr(label).trim(), shape };
+  }
   const m = /^([A-Za-z0-9_\u0400-\u04FF-]+)/.exec(s);
   if (!m) return null;
   let rest = s.slice(m[1].length);
@@ -3469,14 +3606,16 @@ function diagParseFlow(src){
         }
       }
       const kind = diagFlowEdgeKind(op);
-      const from = prev !== -1 ? prev : nodeOf(left, cluster);
-      if (from === -1) return null;
-      for (const piece of splitTop(right, '&')) {
-        const to = nodeOf(piece, cluster);
-        if (to === -1) return null;
-        if (diagEdge(flow, from, to, Object.assign({ label }, kind)) === -1) return null;
-        prev = to;
-        if (piece !== right.trim()) prev = -1; // ветвление: следующий узел слева
+      const sources = prev !== -1 ? [prev] : splitTop(left, '&').map(pc => nodeOf(pc, cluster));
+      if (sources.some(u => u === -1)) return null;
+      for (const from of sources) {
+        for (const piece of splitTop(right, '&')) {
+          const to = nodeOf(piece, cluster);
+          if (to === -1) return null;
+          if (diagEdge(flow, from, to, Object.assign({ label }, kind)) === -1) return null;
+          prev = to;
+          if (piece !== right.trim() || sources.length > 1) prev = -1; // ветвление: следующий узел слева
+        }
       }
       if (right.includes('&')) prev = -1;
     }
@@ -3506,20 +3645,23 @@ function diagParseState(src){
   const ids = new Map();
   const composites = new Map(); // имя → представительный узел
   const SKIP = /^(note|classDef|class\s|style\s|%%)/;
-  let inNote = false, inComposite = null;
+  let inNote = false, inComposite = null, compCluster = -1, compSeen = false;
   let startCount = 0;
-  const nodeOf = raw => {
+  const nodeOf = (raw, cluster) => {
     raw = raw.trim();
     if (raw === '[*]') {
       const id = '[*]#' + (startCount++);
-      const u = diagNode(flow, '', 'dot');
+      const u = diagNode(flow, '', 'dot', cluster);
       if (u === -1) return -1;
       ids.set(id, u);
       return u;
     }
-    if (composites.has(raw)) return composites.get(raw);
-    if (ids.has(raw)) return ids.get(raw);
-    const u = diagNode(flow, raw, 'rounded');
+    if (composites.has(raw) && composites.get(raw) !== null) return composites.get(raw);
+    if (ids.has(raw)) {
+      // композит без представителя (пустое тело) — узел-рамка не нужен
+      return ids.get(raw);
+    }
+    const u = diagNode(flow, raw, 'rounded', cluster === undefined ? -1 : cluster);
     if (u === -1) return -1;
     ids.set(raw, u);
     return u;
@@ -3530,25 +3672,34 @@ function diagParseState(src){
     if (inNote) { if (/^end ?note$/.test(line)) inNote = false; continue; }
     if (SKIP.test(line)) continue;
     if (inComposite !== null) {
-      if (/^}\s*$/.test(line)) { inComposite = null; continue; }
-      // направление и вложенные композиты внутри — исходник
-      if (/^(state\s+\w+\s*\{|\[\*\]\s*-->|direction\b)/.test(line)) return null;
+      if (/^}\s*$/.test(line)) {
+        if (!compSeen) composites.set(inComposite, null);
+        inComposite = null; compCluster = -1; compSeen = false;
+        continue;
+      }
+      if (/^(state\s+\w+\s*\{|direction\b)/.test(line)) return null;
     }
     const comp = /^state\s+([A-Za-z0-9_]+)\s*\{$/.exec(line);
     if (comp) {
       const name = comp[1];
-      // первый следующий узел — представитель композита
+      if (inComposite !== null) return null; // вложенные композиты — исходник
       inComposite = name;
       if (!ids.has(name) && !composites.has(name)) composites.set(name, null);
+      if (flow.clusters.length >= 8) return null;
+      flow.clusters.push({ label: name });
+      compCluster = flow.clusters.length - 1;
+      compSeen = false;
       continue;
     }
     const trans = /^(.+?)\s*-->\s*(.+?)(?:\s*:\s*(.*))?$/.exec(line);
     if (trans) {
-      const from = nodeOf(trans[1]), to = nodeOf(trans[2]);
+      const from = nodeOf(trans[1], inComposite !== null ? compCluster : -1);
+      const to = nodeOf(trans[2], inComposite !== null ? compCluster : -1);
       if (from === -1 || to === -1) return null;
-      if (inComposite !== null) {
+      if (inComposite !== null && !compSeen) {
         // представитель композита — первый узел внутри
-        if (composites.get(inComposite) === null) composites.set(inComposite, from);
+        compSeen = true;
+        composites.set(inComposite, from);
       }
       diagEdge(flow, from, to, { label: trans[3] ? diagStripBr(trans[3].trim()) : null });
       continue;
@@ -3559,9 +3710,10 @@ function diagParseState(src){
       const nm = def[1].trim();
       const shape = def[2] === 'choice' ? 'decision' : (def[2] === 'fork' || def[2] === 'join') ? 'bar' : 'rounded';
       if (!ids.has(nm)) {
-        const u = diagNode(flow, nm, shape);
+        const u = diagNode(flow, nm, shape, inComposite !== null ? compCluster : -1);
         if (u === -1) return null;
         ids.set(nm, u);
+        if (inComposite !== null && !compSeen) { compSeen = true; composites.set(inComposite, u); }
       }
       continue;
     }
@@ -3727,7 +3879,7 @@ function diagParseSeq(src){
     }
     if (line === 'autonumber') { autonumber = true; continue; }
     if (/^activate\s+\S+$/.test(line) || /^deactivate\s+\S+$/.test(line)) continue;
-    const note = /^Note\s+(left of|right of|over)\s+([\w\s]+?)\s*:\s*(.+)$/.exec(line);
+    const note = /^Note\s+(left of|right of|over)\s+([\w\s,]+?)\s*:\s*(.+)$/.exec(line);
     if (note) {
       const who = note[2].split(',').map(s => s.trim()).filter(Boolean);
       for (const wn of who) if (!ai.has(wn)) actorOf(wn);
@@ -3985,6 +4137,7 @@ function diagParseGitgraph(src){
       laneCount++;
       if (laneCount > 8) return null;
       branchIds.set(m[1], { lane: laneCount - 1, x: -1 });
+      curBranch = m[1]; // branch создаёт и сразу переключается
       continue;
     }
     if ((m = /^checkout\s+([\w-]+$)/.exec(line)) || (m = /^switch\s+([\w-]+$)/.exec(line))) {
@@ -3992,11 +4145,17 @@ function diagParseGitgraph(src){
       curBranch = m[1];
       continue;
     }
-    if ((m = /^merge\s+([\w-]+)(?:\s+.*)?$/.exec(line))) {
+    if ((m = /^merge\s+([\w-]+)(?:\s+(.*))?$/.exec(line))) {
       const b = branchIds.get(m[1]);
       if (!b || b.x < 0) return null;
+      const opts2 = m[2] || '';
+      let mid = null, mtag = null;
+      const midm = /(?:^|\s)id:\s*(?:"([^"]*)"|(\S+))/.exec(opts2);
+      if (midm) mid = midm[1] || midm[2];
+      const mtagm = /(?:^|\s)tag:\s*(?:"([^"]*)"|(\S+))/.exec(opts2);
+      if (mtagm) mtag = mtagm[1] || mtagm[2];
       x += 4;
-      commits.push({ lane: branchIds.get(curBranch).lane, x, id: null, tag: null, kind: 'merge', fromLane: b.lane, fromX: b.x });
+      commits.push({ lane: branchIds.get(curBranch).lane, x, id: mid, tag: mtag, kind: 'merge', fromLane: b.lane, fromX: b.x });
       branchIds.get(curBranch).x = x;
       continue;
     }
