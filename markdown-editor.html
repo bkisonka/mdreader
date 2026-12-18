@@ -102,7 +102,9 @@
           ' · ' + words + ' ' + plural(words, 'слово', 'слова', 'слов');
     };
     const applyLang = () => {
-      document.documentElement.lang = ed.lang;
+      // только валидные значения: со старым закешированным компонентом без lang
+      // атрибут не должен получить "undefined"
+      document.documentElement.lang = ed.lang === 'en' ? 'en' : 'ru';
       document.querySelector('.brand-sub').textContent =
         ed.lang === 'en' ? 'Markdown editor' : 'Markdown-редактор';
       update(ed.getValue());

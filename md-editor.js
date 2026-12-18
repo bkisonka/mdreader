@@ -4662,7 +4662,9 @@ function sanitizeHTMLSafe(html){
   let node;
   while ((node = walker.nextNode())) {
     if (node.nodeType === 8) { kill.push(node); continue; }
-    const name = node.tagName;
+    // к верхнему регистру: браузеры сохраняют регистр имён с дефисом, как их
+    // напишет автор — плейсхолдеры должны узнаваться в любом регистре
+    const name = node.tagName.toUpperCase();
     if (!SAFE_TAGS.has(name)) { kill.push(node); continue; }
     if (name === 'A' || name === 'IMG') {
       const attr = name === 'A' ? 'href' : 'src';
@@ -5011,9 +5013,11 @@ class MdEditor {
     this.statusTimer = null;
     this.mathRender = opts.mathRender !== false; // формулы: рисунок или исходник
     this.diagramRender = opts.diagramRender !== false; // диаграммы: рисунок или исходник
-    // язык интерфейса: 'ru' или 'en'; явная опция/атрибут сильнее сохранённого выбора
-    this.lang = opts.lang === 'en' || opts.lang === 'ru' ? opts.lang : 'ru';
-    this._langExplicit = typeof opts.lang === 'string';
+    // язык интерфейса: 'ru' или 'en'; явная валидная опция/атрибут сильнее
+    // сохранённого выбора (опечатка вида data-md-lang="fr" не ломает персист)
+    const langOpt = opts.lang === 'en' || opts.lang === 'ru' ? opts.lang : null;
+    this.lang = langOpt || 'ru';
+    this._langExplicit = !!langOpt;
     // скролл-синк: метка программной прокрутки (гард от петли) и кэш якорей
     this._lockedScroll = null;
     this._lockedTop = 0;
@@ -5021,6 +5025,9 @@ class MdEditor {
     this._lineHeightCache = 0;
     this._resizeTimer = null;
     this._splitRatio = null; // пропорция панелей редактор/превью
+    this._fenceInfo = null; // копия lastFenceInfo этого экземпляра (см. updatePreview)
+    this._lastPersistJson = null; // последняя записанная в localStorage строка
+    this._tabsSig = null; // сигнатура панели вкладок: перестраивать только при изменении
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObs = new ResizeObserver(() => this._onPaneResize());
       this._resizeObs.observe(root);
@@ -5071,6 +5078,7 @@ class MdEditor {
     this.btnLang.className = 'md-lang-btn';
     this.btnLang.textContent = this.lang === 'ru' ? 'En' : 'Ru';
     this.btnLang.title = this.T(this.lang === 'ru' ? 'lang_to_en' : 'lang_to_ru');
+    this.btnLang.setAttribute('aria-label', this.btnLang.title);
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
     this.fileInput.accept = '.md,.markdown,.txt,text/markdown,text/plain';
@@ -5116,6 +5124,9 @@ class MdEditor {
     this.splitter.setAttribute('role', 'separator');
     this.splitter.setAttribute('aria-orientation', 'vertical');
     this.splitter.setAttribute('aria-label', this.T('splitter_aria'));
+    this.splitter.setAttribute('aria-valuemin', '0');
+    this.splitter.setAttribute('aria-valuemax', '100');
+    this.splitter.setAttribute('aria-valuenow', '50');
     this.splitter.tabIndex = 0;
     this.splitter.title = this.T('splitter_t');
 
@@ -5182,7 +5193,7 @@ class MdEditor {
     this.editor.addEventListener('input', () => {
       this.updatePreview();
       clearTimeout(this.saveTimer);
-      this.saveTimer = setTimeout(() => this._persist(), 300);
+      this.saveTimer = setTimeout(() => this._persist(), this._persistDelay());
     });
     this.editor.addEventListener('scroll', () => { this.syncMirror(); this._syncFromEditor(); });
     this.previewContainer.addEventListener('scroll', () => this._syncFromPreview());
@@ -5213,16 +5224,23 @@ class MdEditor {
   }
   renderTabs(){
     const bar = this.tabsBar;
+    // панель вкладок пересобирается на каждый ввод (updatePreview): перестраиваем
+    // DOM только когда заголовки/активность реально поменялись
+    const sig = this.tabs.map(t => this._tabTitle(t)).join('\u0001') +
+      '\u0002' + this.activeId + '\u0003' + this.tabs.length;
+    if (sig === this._tabsSig) return;
+    this._tabsSig = sig;
     bar.replaceChildren();
     this.tabs.forEach(t => {
       const el = document.createElement('div');
+      const title = this._tabTitle(t);
       el.className = 'md-tab' + (t.id === this.activeId ? ' active' : '');
-      el.title = this._tabTitle(t);
+      el.title = title;
       // вкладка доступна с клавиатуры: роль кнопки, фокус, Enter/Пробел
       el.setAttribute('role', 'button');
       el.tabIndex = 0;
       const nm = document.createElement('span');
-      nm.textContent = this._tabTitle(t);
+      nm.textContent = title;
       el.appendChild(nm);
       // крестик у каждой вкладки, включая единственную: она очищается подтверждением
       const cl = document.createElement('button');
@@ -5280,7 +5298,8 @@ class MdEditor {
     if (!t) return;
     t.text = this.editor.value;
     this._renderPreview(t.text); // parseMarkdown обновляет lastFenceInfo для lint
-    this._renderLinter(lint(t.text, lastFenceInfo, this.lang));
+    this._fenceInfo = lastFenceInfo; // экземплярная копия: на странице может быть несколько редакторов
+    this._renderLinter(lint(t.text, this._fenceInfo, this.lang));
     this.renderTabs();
     this.syncMirror();
     this._syncAfterRender();
@@ -5396,7 +5415,7 @@ class MdEditor {
       fixes++;
     }
     // незакрытый блок формулы тянется до конца контейнера — закрыватель в конец
-    if (!inFence && lastFenceInfo && lastFenceInfo.unclosedMath && lastFenceInfo.unclosedMath.length) {
+    if (!inFence && this._fenceInfo && this._fenceInfo.unclosedMath && this._fenceInfo.unclosedMath.length) {
       let trailingNl = false;
       if (lines.length > 1 && lines[lines.length - 1] === '') { lines.pop(); trailingNl = true; }
       lines.push('$$');
@@ -5551,6 +5570,7 @@ class MdEditor {
     const w = Math.round(Math.max(min, Math.min(avail - min, px)));
     this.editorContainer.style.flex = '0 0 ' + w + 'px';
     this._splitRatio = w / avail;
+    this.splitter.setAttribute('aria-valuenow', String(Math.round(this._splitRatio * 100)));
   }
   _splitApply(){
     if (this._splitRatio == null) return;
@@ -5590,6 +5610,7 @@ class MdEditor {
   _splitReset(){
     this._splitRatio = null;
     this.editorContainer.style.flex = '';
+    this.splitter.setAttribute('aria-valuenow', '50'); // сброс — 50/50
     this._persist();
     this._onPaneResize();
   }
@@ -5798,6 +5819,7 @@ class MdEditor {
     this.btnDiag.innerHTML = L('diag');
     this.btnLang.textContent = this.lang === 'ru' ? 'En' : 'Ru';
     this.btnLang.title = L(this.lang === 'ru' ? 'lang_to_en' : 'lang_to_ru');
+    this.btnLang.setAttribute('aria-label', this.btnLang.title);
     this._buildToolbar();
     this.editor.placeholder = L('placeholder');
     this.splitter.title = L('splitter_t');
@@ -5807,22 +5829,31 @@ class MdEditor {
     this._applyDir();     // подсказка кнопки направления
     this._applyMathBtn(); // подсказки формул/диаграмм
     this.renderTabs();    // «Новый документ», подсказки вкладок
-    // линтер перерисовывается сообщениями на текущем языке; lastFenceInfo всегда
-    // соответствует последнему рендеру активной вкладки
+    // линтер перерисовывается сообщениями на текущем языке; _fenceInfo —
+    // экземплярная копия от последнего рендера этой вкладки (не глобаль)
     const t = this._activeTab();
     if (t && this.linterPanel.style.display === 'block')
-      this._renderLinter(lint(t.text, lastFenceInfo, this.lang));
+      this._renderLinter(lint(t.text, this._fenceInfo, this.lang));
   }
 
   /* --- персист --- */
+  _persistDelay(){
+    // сериализация больших документов в localStorage дороже — пишем реже
+    let n = 0;
+    for (const t of this.tabs) n += t.text.length;
+    return n > 524288 ? 2000 : 300;
+  }
   _persist(){
     if (!this.storageEnabled) return;
     try {
-      localStorage.setItem(this.storageKey, JSON.stringify({
+      const json = JSON.stringify({
         tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName, dir:t.dir === 'rtl' ? 'rtl' : 'ltr' })),
         activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender, diagramRender: this.diagramRender,
         split: this._splitRatio, lang: this.lang
-      }));
+      });
+      if (json === this._lastPersistJson) return; // состояние не менялось — не пишем
+      localStorage.setItem(this.storageKey, json);
+      this._lastPersistJson = json;
     } catch(e) {
       if (e.name === 'QuotaExceededError' || e.code === 22) {
         this._status(this.T('storage_full'), 'err');

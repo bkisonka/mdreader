@@ -1286,6 +1286,68 @@ async function main() {
       Array.from(svgs).filter(s => !s.closest('.md-math-block')).length === 1);
   }
 
+  /* ===== 33. Аудит-правки: паритет словаря, санитайзер, a11y, персист ===== */
+  {
+    // паритет ключей словаря ru/en — статический разбор исходника
+    const grab = name => {
+      const start = SRC.indexOf('const STR = {');
+      const blockStart = SRC.indexOf(name + ': {', start);
+      const blockEnd = SRC.indexOf('\n  },', blockStart);
+      return [...SRC.slice(blockStart, blockEnd).matchAll(/^    ([a-z0-9_]+):/gm)].map(m => m[1]);
+    };
+    const ru = grab('ru'), en = grab('en');
+    check('словарь: паритет ru/en', ru.length > 40 && en.length === ru.length &&
+      ru.every(k => en.includes(k)) && en.every(k => ru.includes(k)));
+
+    // санитайзер узнаёт плейсхолдеры в любом регистре имени тега
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const frag = w.MdEditor.sanitizeHTMLSafe('<md-math data-src="x" data-display="1"></md-math>');
+    const tmp = w.document.createElement('div');
+    tmp.appendChild(frag.cloneNode(true));
+    check('санитайзер: md-math в нижнем регистре выживает', !!tmp.querySelector('md-math') &&
+      tmp.querySelector('md-math').getAttribute('data-src') === 'x');
+
+    // a11y: разделитель объявляет долю в процентах, кнопка языка — действие
+    const sh = el.shadowRoot;
+    const sp = sh.querySelector('.md-splitter');
+    check('разделитель: aria-valuemin/max/now', sp.getAttribute('aria-valuemin') === '0' &&
+      sp.getAttribute('aria-valuemax') === '100' && sp.getAttribute('aria-valuenow') === '50');
+    const langBtn = sh.querySelectorAll('.md-menubar button')[7];
+    check('кнопка языка: aria-label с действием', (langBtn.getAttribute('aria-label') || '').length > 5);
+
+    // renderTabs: без изменения заголовков DOM не пересобирается
+    ed.setValue('# Заголовок');
+    const tabEl = sh.querySelector('.md-tab');
+    ed.setValue('# Заголовок'); // тот же заголовок — сигнатура не изменилась
+    check('вкладки: DOM не пересобирается без изменения заголовков', sh.querySelector('.md-tab') === tabEl);
+    ed.setValue('# Другой заголовок');
+    check('вкладки: смена заголовка пересобирает панель', sh.querySelector('.md-tab') !== tabEl);
+
+    // _fenceInfo — экземплярная копия от рендера этого редактора (не глобаль)
+    ed.setValue('```\nнезакрытый\n');
+    check('линтер: _fenceInfo обновляется при рендере', !!ed._fenceInfo && ed._fenceInfo.unclosed === true);
+
+    // персист: идентичное состояние не пишется повторно, дебаунс адаптивный
+    const w2 = makeDom();
+    const c1 = w2.document.createElement('div');
+    w2.document.body.appendChild(c1);
+    const edA = w2.MdEditor.mount(c1, { storageKey: 'persist-key' });
+    // localStorage в jsdom — Proxy: перехватываем только на прототипе
+    let writes = 0;
+    const storageProto = Object.getPrototypeOf(w2.localStorage);
+    const origSet = storageProto.setItem;
+    storageProto.setItem = function (k, v) { writes++; return origSet.call(this, k, v); };
+    edA._persist();
+    edA._persist(); // состояние не менялось — записи нет
+    storageProto.setItem = origSet;
+    check('персист: идентичное состояние не пишется', writes === 1);
+    edA.tabs[0].text = 'x'.repeat(600000);
+    check('персист: большой документ — дебаунс 2000 мс', edA._persistDelay() === 2000);
+    edA.tabs[0].text = 'маленький';
+    check('персист: маленький документ — дебаунс 300 мс', edA._persistDelay() === 300);
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));
