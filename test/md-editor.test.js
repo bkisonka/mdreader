@@ -988,6 +988,16 @@ async function main() {
     ed.toggleMath();
     pv = el.shadowRoot.querySelector('.md-preview-content');
     check('формулы: тумблер возвращает рисунок', pv.querySelectorAll('svg.md-math-svg').length === 2);
+
+    /* --- регресс: блок формулы внутри списка/цитаты не роняет разбор --- */
+    const inList = md('- пункт\n\n  $$\n  x = 1\n  $$\n\n- ещё', true);
+    check('формулы: блок $$ внутри списка рендерится', inList.includes('data-display="1"') && inList.includes('<li'));
+    const inQuote = md('> цитата\n>\n> $$\n> y = 2\n> $$', true);
+    check('формулы: блок $$ внутри цитаты рендерится', /blockquote/.test(inQuote) && inQuote.includes('data-display="1"'));
+    // маска линтера: строки формулы в контейнере не проверяются
+    ed.setValue('- пункт\n\n  $$\n  x` = 1\n  $$');
+    check('формулы: линтер молчит на формуле в списке', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+
     /* --- линтер --- */
     ed.setValue('$5 и $10 — цены');
     check('формулы: линтер молчит на ценах', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);

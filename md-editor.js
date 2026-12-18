@@ -915,7 +915,8 @@ function parseList(lines, start, refs, depth, collect, ctx, srcLines){
   }
   const inner = items.map(it => {
     while (it.content.length && !it.content[it.content.length - 1].trim()) { it.content.pop(); it.origin.pop(); }
-    const itemCtx = ctx ? { origin: it.origin, fenced: ctx.fenced, unclosedArr: ctx.unclosedArr } : null;
+    const itemCtx = ctx ? { origin: it.origin, fenced: ctx.fenced, unclosedArr: ctx.unclosedArr,
+      math: ctx.math, unclosedMath: ctx.unclosedMath } : null;
     const body = collect ? '' : parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1, collect, ctx: itemCtx, srcLines });
     // содержимое-блок (а не tight-абзац) печатается с новой строки после <li>
     const blockFirst = /^<(?:ul|ol|blockquote|pre|hr|table|h[1-6]|p)[\s>]/.test(body);
@@ -1022,7 +1023,7 @@ function parseBlocks(lines, opts){
         if (content) content += '\n';
       }
       // маска «строки внутри блока формулы» для линтера
-      if (opts.ctx) {
+      if (opts.ctx && opts.ctx.math) {
         for (let k = openIdx; k < i; k++) {
           const o = opts.ctx.origin[k];
           if (o >= 0) opts.ctx.math[o] = true;
@@ -1107,7 +1108,8 @@ function parseBlocks(lines, opts){
       }
       // в режиме сбора цитата разбирается (определения ссылок внутри цитат
       // регистрируются глобально), но не рендерится
-      const quoteCtx = bufOrigin ? { origin: bufOrigin, fenced: opts.ctx.fenced, unclosedArr: opts.ctx.unclosedArr } : null;
+      const quoteCtx = bufOrigin ? { origin: bufOrigin, fenced: opts.ctx.fenced, unclosedArr: opts.ctx.unclosedArr,
+        math: opts.ctx.math, unclosedMath: opts.ctx.unclosedMath } : null;
       const innerHtml = parseBlocks(buf, { refs, tight: false, depth: depth + 1, collect, ctx: quoteCtx, srcLines: opts.srcLines });
       frags.push(collect ? '' : withLine('<blockquote>\n' + innerHtml + '</blockquote>\n', srcLineAttr(opts, qStart)));
       continue;
