@@ -1031,6 +1031,13 @@ function parseBlocks(lines, opts){
         if (!closed) opts.ctx.unclosedMath.push(opts.ctx.origin[openIdx]);
       }
       if (opts.collect) continue;
+      // незакрытый блок — не формула: как в эталоне, он остаётся текстом
+      // (линтер при этом сообщает об ошибке)
+      if (!closed) {
+        const rawText = lines.slice(openIdx, i).join('\n');
+        frags.push(withLine('<p>' + escText(rawText) + '</p>\n', srcLineAttr(opts, openIdx)));
+        continue;
+      }
       if (renderHooks && renderHooks.math) {
         // пустая строка внутри блока делит его на отдельные формулы
         // (порт split_formulas: каждая рисуется своей картинкой)
@@ -2643,9 +2650,9 @@ function delimGlyphBox(d, innerAsc, innerDesc, fs){
     }
     return { w: (n === 1 ? 0.12 : 0.26) * fs, asc: ih / 2, desc: ih / 2, ops: lines };
   }
-  // глиф-скобка в serif занимает по высоте примерно свой font-size:
-  // берём размер равным высоте содержимого (кап 0.92 — запас на петли глифа)
-  const size = Math.max(fs, ih * 0.92);
+  // глиф-скобка в serif занимает по высоте примерно 0.83 своего font-size:
+  // размер с запасом делает её ровно по высоте содержимого
+  const size = Math.max(fs, ih * 1.1);
   const m = mathMeasure(d, false, size);
   return { w: m.w, asc: m.asc, desc: m.desc, ops: [{ op: 't', s: d, x: 0, y: 0, it: false, size }] };
 }
@@ -2658,14 +2665,14 @@ function layoutSurround(inner, left, right, fs){
   for (const d of left !== null ? [left, null] : [null]) {
     if (!d) break;
     const gb = delimGlyphBox(d, inner.asc, inner.desc, fs);
-    parts.push({ b: gb, dx: x, dy: centerDelta - (gb.asc - gb.desc) / 2 });
+    parts.push({ b: gb, dx: x, dy: (gb.asc - gb.desc) / 2 - centerDelta });
     x += gb.w + 0.08 * fs;
   }
   parts.push({ b: inner, dx: x, dy: 0 });
   x += inner.w;
   if (right) {
     const gb = delimGlyphBox(right, inner.asc, inner.desc, fs);
-    parts.push({ b: gb, dx: x + 0.08 * fs, dy: centerDelta - (gb.asc - gb.desc) / 2 });
+    parts.push({ b: gb, dx: x + 0.08 * fs, dy: (gb.asc - gb.desc) / 2 - centerDelta });
     x += 0.08 * fs + gb.w;
   }
   const bx = bxCompose(parts);
@@ -2888,11 +2895,10 @@ DiagScene.prototype.text = function(x, y, s, opts){
 // Единица U — ширина клетки в CSS-пикселях; клетки квадратные, текст —
 // 0.72U по высоте. Фигуры и линии — currentColor (цвет текста превью),
 // рамки подграфов приглушены.
-const DIAG_CANVAS_UNIT_FONT = 0.78;
-function diagRenderCanvas(scene, U, color){
+function diagRenderCanvas(scene, U, color, fs){
   const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
   const cv = document.createElement('canvas');
-  const wPx = Math.ceil(scene.w * U), hPx = Math.ceil(scene.h * U);
+  const wPx = Math.ceil(scene.w * U), hPx = Math.ceil(scene.h * 2 * U);
   cv.width = Math.max(1, Math.round(wPx * dpr));
   cv.height = Math.max(1, Math.round(hPx * dpr));
   cv.style.width = wPx + 'px';
@@ -2905,34 +2911,37 @@ function diagRenderCanvas(scene, U, color){
   g.strokeStyle = color;
   g.fillStyle = color;
   g.lineWidth = 1;
-  const lw = k => Math.max(1, k * U * 0.08);
+  // единицы рисунка: клетка по горизонтали и её половина по вертикали
+  // (в сцене y — ряды клеток, поэтому на экране он вдвое выше x)
+  const X = x => x * U, Y = y => y * 2 * U;
+  const lw = k => Math.max(1, k * U * 0.22);
   const path = pts => {
     g.beginPath();
-    g.moveTo(pts[0][0] * U, pts[0][1] * U);
-    for (let k = 1; k < pts.length; k++) g.lineTo(pts[k][0] * U, pts[k][1] * U);
+    g.moveTo(X(pts[0][0]), Y(pts[0][1]));
+    for (let k = 1; k < pts.length; k++) g.lineTo(X(pts[k][0]), Y(pts[k][1]));
   };
   const roundPath = (pts, r) => {
     // ломаная со скруглёнными углами: дуги-квадратики на вершинах
-    const R = Math.min(r, 0.49) * U;
+    const R = Math.max(0, r) * U;
     g.beginPath();
-    g.moveTo(pts[0][0] * U, pts[0][1] * U);
+    g.moveTo(X(pts[0][0]), Y(pts[0][1]));
     for (let k = 1; k < pts.length - 1; k++) {
       const p = pts[k], prev = pts[k - 1], next = pts[k + 1];
-      const v1 = [p[0] - prev[0], p[1] - prev[1]], v2 = [next[0] - p[0], next[1] - p[1]];
+      const v1 = [p[0] - prev[0], (p[1] - prev[1]) * 2], v2 = [next[0] - p[0], (next[1] - p[1]) * 2];
       const l1 = Math.hypot(v1[0], v1[1]) || 1, l2 = Math.hypot(v2[0], v2[1]) || 1;
-      const r1 = Math.min(R, l1 / 2), r2 = Math.min(R, l2 / 2);
-      g.lineTo((p[0] - v1[0] / l1 * r1) * U, (p[1] - v1[1] / l1 * r1) * U);
-      g.quadraticCurveTo(p[0] * U, p[1] * U, (p[0] + v2[0] / l2 * r2) * U, (p[1] + v2[1] / l2 * r2) * U);
+      const r1 = Math.min(R, l1 * U / 2), r2 = Math.min(R, l2 * U / 2);
+      g.lineTo(X(p[0]) - v1[0] / l1 * r1, Y(p[1]) - v1[1] / l1 * r1);
+      g.quadraticCurveTo(X(p[0]), Y(p[1]), X(p[0]) + v2[0] / l2 * r2, Y(p[1]) + v2[1] / l2 * r2);
     }
     const last = pts[pts.length - 1];
-    g.lineTo(last[0] * U, last[1] * U);
+    g.lineTo(X(last[0]), Y(last[1]));
   };
   for (const it of scene.items) {
     g.save();
-    if (it.dash) g.setLineDash([3.5 * U * 0.25, 3 * U * 0.25]);
+    if (it.dash) g.setLineDash([U * 0.55, U * 0.55]);
     if (it.op === 'line') {
       g.lineWidth = lw(it.stroke);
-      g.beginPath(); g.moveTo(it.x1 * U, it.y1 * U); g.lineTo(it.x2 * U, it.y2 * U); g.stroke();
+      g.beginPath(); g.moveTo(X(it.x1), Y(it.y1)); g.lineTo(X(it.x2), Y(it.y2)); g.stroke();
     } else if (it.op === 'curve') {
       g.lineWidth = lw(it.stroke);
       roundPath(it.pts, it.radius);
@@ -2940,14 +2949,15 @@ function diagRenderCanvas(scene, U, color){
     } else if (it.op === 'rect') {
       g.lineWidth = lw(1);
       g.beginPath();
-      if (g.roundRect) g.roundRect(it.x * U, it.y * U, it.w * U, it.h * U, (it.r || 0) * U);
-      else g.rect(it.x * U, it.y * U, it.w * U, it.h * U);
+      const rr = Math.min((it.r || 0) * U, it.w * U / 2, it.h * 2 * U / 2);
+      if (g.roundRect) g.roundRect(X(it.x), Y(it.y), it.w * U, it.h * 2 * U, rr);
+      else g.rect(X(it.x), Y(it.y), it.w * U, it.h * 2 * U);
       if (it.fill) { g.save(); g.globalAlpha = 0.12; g.fill(); g.restore(); }
       g.stroke();
     } else if (it.op === 'oval') {
       g.lineWidth = lw(1);
       g.beginPath();
-      g.ellipse(it.cx * U, it.cy * U, it.rx * U, it.ry * U, 0, 0, Math.PI * 2);
+      g.ellipse(X(it.cx), Y(it.cy), it.rx * U, it.ry * 2 * U, 0, 0, Math.PI * 2);
       g.stroke();
     } else if (it.op === 'poly') {
       g.lineWidth = lw(1);
@@ -2962,16 +2972,15 @@ function diagRenderCanvas(scene, U, color){
       // треугольные наконечники на концах ломаной, вдоль её направления
       g.lineWidth = lw(1);
       const tip = (p, q) => {
-        const dx = p[0] - q[0], dy = p[1] - q[1];
+        const dx = X(p[0]) - X(q[0]), dy = Y(p[1]) - Y(q[1]);
         const l = Math.hypot(dx, dy) || 1;
         const ux = dx / l, uy = dy / l;
-        const s = 0.7;
-        // остриё в p, крылья назад вдоль направления ребра
-        const bx = p[0] - ux * s, by = p[1] - uy * s;
+        const s = 1.8 * U, hw = 0.9 * U;
+        const bx = X(p[0]) - ux * s, by = Y(p[1]) - uy * s;
         g.beginPath();
-        g.moveTo(p[0] * U, p[1] * U);
-        g.lineTo((bx - uy * s * 0.45) * U, (by + ux * s * 0.45) * U);
-        g.lineTo((bx + uy * s * 0.45) * U, (by - ux * s * 0.45) * U);
+        g.moveTo(X(p[0]), Y(p[1]));
+        g.lineTo(bx - uy * hw, by + ux * hw);
+        g.lineTo(bx + uy * hw, by - ux * hw);
         g.closePath();
         g.fill();
       };
@@ -2980,21 +2989,31 @@ function diagRenderCanvas(scene, U, color){
     }
     g.restore();
   }
-  g.font = DIAG_CANVAS_UNIT_FONT * U + 'px ' + DIAG_FONT_FAMILY;
+  g.font = (fs || 16) + 'px ' + DIAG_FONT_FAMILY;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
+  const fontPx = fs || 16;
   for (const t of scene.texts) {
     g.save();
-    if (t.dim) g.globalAlpha = 0.62;
     if (t.anchor === 'start') g.textAlign = 'left';
     else if (t.anchor === 'end') g.textAlign = 'right';
     else g.textAlign = 'center';
-    g.fillText(t.s, t.x * U, t.y * U);
+    if (t.bg && t.s) {
+      // подпись ребра вырезает линию под собой — читается как в эталоне
+      const tw = g.measureText(t.s).width;
+      const bx = t.anchor === 'start' ? X(t.x) : t.anchor === 'end' ? X(t.x) - tw : X(t.x) - tw / 2;
+      g.save();
+      g.globalCompositeOperation = 'destination-out';
+      g.fillRect(bx - 2, Y(t.y) - fontPx * 0.62, tw + 4, fontPx * 1.24);
+      g.restore();
+    }
+    if (t.dim) g.globalAlpha = 0.62;
+    g.fillText(t.s, X(t.x), Y(t.y));
     g.restore();
   }
   return cv;
 }
-const DIAG_FONT_FAMILY = "system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif";
+const DIAG_FONT_FAMILY = "ui-monospace,'SF Mono','Cascadia Code',Menlo,Consolas,monospace";
 
 
 /* ===== Диаграммы: модель графа (порт flow.rs) ===== */
@@ -3028,6 +3047,8 @@ function diagTurnDir(dir){ return { tb: 'lr', bt: 'lr', lr: 'tb', rl: 'tb' }[dir
    потока (main) и поперёк (cross), на экран поворачивается в конце. */
 function diagLayout(flow, dir){
   const vertical = diagDirIsVertical(dir);
+  const nodeGap = 3 * DIAG_NODE_GAP;   // roomy: просторные зазоры эталона
+  const rankGap = 2 * DIAG_RANK_GAP;
   const n = flow.nodes.length;
   const edgeLines = flow.edges.map(e => diagWrap(e.label || '', DIAG_EDGE_WRAP));
   // --- размеры узлов (клетки): подпись с полями, место портам на стороне ---
@@ -3060,6 +3081,11 @@ function diagLayout(flow, dir){
       }
       h = Math.max(h, lines.length + (pad ? 2 : 0));
     }
+    // просторная раскладка эталона (roomy): поля вокруг подписи и нечётная
+    // ширина, чтобы фигуры получили настоящие контуры, а не клетки-пятна
+    const room = 1;
+    w = (w + 2 * room) | 1;
+    h += 2 * room;
     size.push(vertical ? [h, w] : [w, h]);
     text.push(lines);
   }
@@ -3163,7 +3189,7 @@ function diagLayout(flow, dir){
     for (const id of layer) {
       const half = Math.ceil(items[id].wide / 2);
       items[id].cross = x + half;
-      x += items[id].wide + (items[id].node === -1 ? DIAG_DUMMY_GAP : DIAG_NODE_GAP);
+      x += items[id].wide + (items[id].node === -1 ? DIAG_DUMMY_GAP : nodeGap);
     }
   };
   ranks.forEach(packLayer);
@@ -3182,11 +3208,25 @@ function diagLayout(flow, dir){
       for (let i = 0; i < layer.length; i++) {
         const id = layer[i];
         const half = Math.ceil(items[id].wide / 2);
-        const gap = items[id].node === -1 ? DIAG_DUMMY_GAP : DIAG_NODE_GAP;
+        const gap = items[id].node === -1 ? DIAG_DUMMY_GAP : nodeGap;
         const left = i === 0 ? -Infinity : items[layer[i - 1]].cross + Math.ceil(items[layer[i - 1]].wide / 2) + gap + half;
         items[id].cross = Math.max(left, wish[i], x);
         x = items[id].cross + half - 1; // хвост текущего
       }
+    }
+  }
+
+  // --- нормализация: левый край схемы — клетка 0 (эталон сдвигает схему
+  // вправо после выравнивания; без этого левые стороны фигур уезжают
+  // в отрицательные координаты и обрезаются канвой) ---
+  {
+    let minLeft = Infinity;
+    for (const it of items) {
+      const pad = it.node !== -1 && flow.nodes[it.node].cluster !== -1 ? DIAG_FRAME_PAD : 0;
+      minLeft = Math.min(minLeft, it.cross - Math.ceil(it.wide / 2) - pad);
+    }
+    if (minLeft !== 0 && isFinite(minLeft)) {
+      for (const it of items) it.cross -= minLeft;
     }
   }
 
@@ -3224,16 +3264,18 @@ function diagLayout(flow, dir){
     if (back[ei]) continue;
     const e = flow.edges[ei];
     const r = rank[e.from];
-    const need = edgeLines[ei].length + 1;
+    const need = vertical ? edgeLines[ei].length + 1 : diagWidest(edgeLines[ei]) + 8;
     if (need > gapExtra[r]) gapExtra[r] = need;
   }
+  // рамке подграфа нужны поля над верхним и под нижним слоем
+  const framePad = flow.clusters.length ? DIAG_FRAME_PAD + 1 : 0;
   const rankTop = [];
-  let yy = 0;
+  let yy = framePad;
   for (let r = 0; r < ranks.length; r++) {
     rankTop.push(yy);
-    yy += rankH[r] + DIAG_RANK_GAP + gapExtra[r];
+    yy += rankH[r] + rankGap + gapExtra[r];
   }
-  const mainLen = Math.max(1, yy - DIAG_RANK_GAP);
+  const mainLen = Math.max(1, yy - rankGap + framePad);
 
   // --- полосы рёбер циклов: за правым краем ---
   let maxCross = 0;
@@ -3297,6 +3339,13 @@ function diagLayout(flow, dir){
     const pts = [];
     const startPort = nodePort(e.from, ei, true);
     pts.push([startPort.along, startPort.cross]);
+    // соседние узлы — косая линия от порта к порту, как в mermaid/эталоне
+    if (chain.length === 2 && items[chain[0]].node !== -1 && items[chain[1]].node !== -1) {
+      const endPort = nodePort(e.to, ei, false);
+      pts.push([endPort.along, endPort.cross]);
+      paths.push(pts);
+      continue;
+    }
     for (let k = 0; k + 1 < chain.length; k++) {
       const a = items[chain[k]], b = items[chain[k + 1]];
       const aBottom = a.node !== -1 ? rankTop[a.rank] + mainSize(a.node) - 1 : rankTop[a.rank];
@@ -3340,19 +3389,19 @@ function diagLayout(flow, dir){
   const shapeStroke = (r, o) => {
     const { x, y, w, h } = o;
     switch (r) {
-      case 'rect': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, 0.15); break;
-      case 'rounded': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, Math.min((h - 1) / 2, 1.2)); break;
-      case 'stadium': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, (h - 1) / 2); break;
+      case 'rect': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, 0.45); break;
+      case 'rounded': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, Math.min((h - 1), 1.2)); break;
+      case 'stadium': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, h - 1); break;
       case 'subroutine':
-        scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, 0.15);
-        scene.line(x + 1.8, y + 0.5, x + 1.8, y + h - 0.5, 1);
-        scene.line(x + w - 1.8, y + 0.5, x + w - 1.8, y + h - 0.5, 1);
+        scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, 0.45);
+        scene.line(x + 1.5, y + 0.5, x + 1.5, y + h - 0.5, 1);
+        scene.line(x + w - 1.5, y + 0.5, x + w - 1.5, y + h - 0.5, 1);
         break;
       case 'cylinder':
-        scene.line(x + 0.5, y + 1.4, x + 0.5, y + h - 1.4, 1);
-        scene.line(x + w - 0.5, y + 1.4, x + w - 0.5, y + h - 1.4, 1);
-        scene.curve([[x + 0.5, y + h - 1.4], [(x + w / 2), y + h - 0.4], [x + w - 0.5, y + h - 1.4]], 0, 1);
-        scene.oval(x + w / 2, y + 1.4, (w - 1) / 2, 0.9);
+        scene.line(x + 0.5, y + 0.9, x + 0.5, y + h - 0.9, 1);
+        scene.line(x + w - 0.5, y + 0.9, x + w - 0.5, y + h - 0.9, 1);
+        scene.curve([[x + 0.5, y + h - 0.9], [(x + w / 2), y + h - 0.5], [x + w - 0.5, y + h - 0.9]], 0, 1);
+        scene.oval(x + w / 2, y + 0.9, (w - 1) / 2, 0.4);
         break;
       case 'circle': case 'dot':
         scene.oval(x + w / 2, y + h / 2, (w - 1) / 2, (h - 1) / 2);
@@ -3364,20 +3413,22 @@ function diagLayout(flow, dir){
         scene.poly([[x + w / 2, y + 0.5], [x + w - 0.5, y + h / 2], [x + w / 2, y + h - 0.5], [x + 0.5, y + h / 2]]);
         break;
       case 'hexagon':
-        scene.poly([[x + 2, y + 0.5], [x + w - 2, y + 0.5], [x + w - 0.5, y + h / 2], [x + w - 2, y + h - 0.5], [x + 2, y + h - 0.5], [x + 0.5, y + h / 2]]);
+        scene.poly([[x + 1.5, y + 0.5], [x + w - 1.5, y + 0.5], [x + w - 0.5, y + h / 2], [x + w - 1.5, y + h - 0.5], [x + 1.5, y + h - 0.5], [x + 0.5, y + h / 2]]);
         break;
     }
   };
   // рамки подграфов — приглушённые
   for (const f of frames) {
     const r = cornerRect(f.m0, f.c0, f.m1 - f.m0, f.c1 - f.c0);
-    scene.rect(r.x, r.y, r.w, r.h, 0.3, true);
+    scene.rect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1, 0.5, true);
     if (f.label) scene.text(r.x + 2, r.y + 1, f.label, { anchor: 'start', dim: true });
   }
   // рёбра: косые от порта к порту для соседних слоёв, колено для дальних
   for (let ei = 0; ei < flow.edges.length; ei++) {
     const e = flow.edges[ei];
-    const pts = paths[ei].map(p => S(p[0], p[1]));
+    // клетка → центр клетки: концы рёбер совпадают с центрами краевых
+    // клеток контура, как в эталоне
+    const pts = paths[ei].map(p => { const q = S(p[0], p[1]); return [q[0] + 0.5, q[1] + 0.5]; });
     const stroke = e.stroke === 'dotted' ? 1 : e.stroke === 'thick' ? 2 : 1;
     const straight = pts.length === 2;
     scene.curve(pts, straight ? 0 : DIAG_BEND, stroke, e.stroke === 'dotted');
@@ -3419,9 +3470,10 @@ function diagLayout(flow, dir){
       const mid = pts.length % 2 ? pts[k] : [(pts[k - 1][0] + pts[k][0]) / 2, (pts[k - 1][1] + pts[k][1]) / 2];
       const n2 = edgeLines[ei].length;
       const widest2 = diagWidest(edgeLines[ei]);
-      const lx = Math.max(widest2 / 2 + 0.5, Math.min(scene.w - widest2 / 2 - 0.5, mid[0]));
+      let lx = Math.max(widest2 / 2 + 0.5, Math.min(scene.w - widest2 / 2 - 0.5, mid[0]));
+      if (back[ei]) lx = Math.max(widest2 / 2 + 0.5, mid[0] - widest2 / 2 - 1);
       for (let li = 0; li < n2; li++)
-        scene.text(lx, mid[1] + (li - (n2 - 1) / 2) * 0.95, edgeLines[ei][li], { dim: true });
+        scene.text(lx, mid[1] + (li - (n2 - 1) / 2) * 0.95, edgeLines[ei][li], { dim: true, bg: true });
     }
   }
   // узлы: контур + подпись
@@ -3530,6 +3582,9 @@ function diagParseFlow(src){
         flow.nodes[u].label = ref.label;
         flow.nodes[u].shape = ref.shape;
       }
+      // узел, впервые упомянутый вне подграфа, но использованный внутри, —
+      // член этого подграфа (как в эталоне)
+      if (cluster !== -1 && flow.nodes[u].cluster === -1) flow.nodes[u].cluster = cluster;
       return u;
     }
     const u = diagNode(flow, ref.label, ref.shape, cluster);
@@ -3546,7 +3601,8 @@ function diagParseFlow(src){
     const sg = /^subgraph\s+(.*)$/.exec(line);
     if (sg) {
       if (cluster !== -1) return null; // вложенные подграфы — исходник
-      const title = diagUnquote(sg[1].replace(/\[[^\]]*\]$/, '').trim() || sg[1]);
+      const sh = /^(\S+)\s*\[(.*)\]\s*$/.exec(sg[1]);
+      const title = diagUnquote(sh ? sh[2].trim() : sg[1]);
       if (flow.clusters.length >= 8) return null;
       flow.clusters.push({ label: diagStripBr(title) });
       cluster = flow.clusters.length - 1;
@@ -3584,7 +3640,7 @@ function diagParseFlow(src){
     }
     // подпись ребра: -- text --> и -->|text|
     let prev = -1;
-    for (let i = 0; i + 1 < parts.length; i += 2) {
+    for (let i = 0; i + 1 < parts.length; i++) {
       let left = parts[i].text, right = parts[i + 1].text, op = parts[i].op;
       let label = parts[i].labelText || null;
       // подпись сразу после стрелки: -->|text|
@@ -3616,6 +3672,7 @@ function diagParseFlow(src){
         for (const piece of splitTop(right, '&')) {
           const to = nodeOf(piece, cluster);
           if (to === -1) return null;
+          if (from === to) return null; // петля на себя — исходник (как в эталоне)
           if (diagEdge(flow, from, to, Object.assign({ label }, kind)) === -1) return null;
           prev = to;
           if (piece !== right.trim() || sources.length > 1) prev = -1; // ветвление: следующий узел слева
@@ -3806,7 +3863,10 @@ function diagParseClass(src){
     if (inBlock !== null) {
       if (/^}\s*$/.test(line)) {
         const u = ids.get(blockName);
-        if (u !== undefined && blockLines.length) flow.nodes[u].label = blockLines.join('\n');
+        if (u !== undefined && blockLines.length) {
+          const cur = flow.nodes[u].label;
+          flow.nodes[u].label = cur + '\n' + blockLines.join('\n');
+        }
         inBlock = null;
         continue;
       }
@@ -3826,16 +3886,23 @@ function diagParseClass(src){
       if (decl[2]) flow.nodes[u].label = '<<' + decl[2] + '>>\n' + decl[1];
       continue;
     }
-    const rel = /^([\w~]+)\s*(?:"([^"]*)")?\s*(<\|--|\*--|o--|-->|\.\.|-->|--|\.\.>|\.\|--|<\|--)\s*(?:"([^"]*)")?\s*([\w~]+)(?:\s*:\s*(.*))?$/.exec(line);
+    const rel = /^([\w~]+)\s*(?:"([^"]*)")?\s*(<\|--|\.\.\|>|--\|>|\*--|o--|-->|--\*|--o|\.\.>|\.\.|--)\s*(?:"([^"]*)")?\s*([\w~]+)(?:\s*:\s*(.*))?$/.exec(line);
     if (rel) {
       const from = nodeOf(rel[1]), to = nodeOf(rel[5]);
       if (from === -1 || to === -1) return null;
+      if (from === to) return null; // связь класса с собой — исходник
       const op = rel[3];
       let opts = { label: (rel[6] || '').trim() || null, fromCard: rel[2] || null, toCard: rel[4] || null };
-      if (op === '<|--') opts = Object.assign(opts, { start: 'none', end: 'triangle', stroke: 'solid' });
+      // как в эталоне: треугольник наследования — у родителя (слева у <|--,
+      // справа у ..|>/--|>), ромб композиции/агрегации — у владельца
+      if (op === '<|--') opts = Object.assign(opts, { start: 'triangle', end: 'none', stroke: 'solid' });
+      else if (op === '..|>') opts = Object.assign(opts, { start: 'none', end: 'triangle', stroke: 'dotted' });
+      else if (op === '--|>') opts = Object.assign(opts, { start: 'none', end: 'triangle', stroke: 'solid' });
       else if (op === '*--') opts = Object.assign(opts, { start: 'diamondfill', end: 'none', stroke: 'solid' });
       else if (op === 'o--') opts = Object.assign(opts, { start: 'diamond', end: 'none', stroke: 'solid' });
       else if (op === '-->') opts = Object.assign(opts, { start: 'none', end: 'arrow', stroke: 'solid' });
+      else if (op === '--*') opts = Object.assign(opts, { start: 'none', end: 'diamondfill', stroke: 'solid' });
+      else if (op === '--o') opts = Object.assign(opts, { start: 'none', end: 'diamond', stroke: 'solid' });
       else if (op === '..>') opts = Object.assign(opts, { start: 'none', end: 'arrow', stroke: 'dotted' });
       else opts = Object.assign(opts, { stroke: op === '..' ? 'dotted' : 'solid' });
       diagEdge(flow, from, to, opts);
@@ -3859,7 +3926,8 @@ function diagTextBox(scene, x, y, s, opts){
 /* --- sequenceDiagram (+ ZenUML через zenuml → seq-текст) --- */
 function diagParseSeq(src){
   const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
-  if (!/^(sequenceDiagram|zenuml)$/.test(lines[0] || '')) return null;
+  const isZen = /^zenuml$/i.test(lines[0] || '');
+  if (!/^(sequenceDiagram|zenuml)$/i.test(lines[0] || '')) return null;
   const actors = []; // {name, label}
   const ai = new Map();
   const actorOf = name => {
@@ -3882,6 +3950,10 @@ function diagParseSeq(src){
       continue;
     }
     if (line === 'autonumber') { autonumber = true; continue; }
+    if (isZen && /^[\w$.]+(?:\s*,\s*[\w$.]+)*$/.test(line)) {
+      for (const nm of line.split(',')) { const t = nm.trim(); if (!ai.has(t)) actorOf(t); }
+      continue;
+    }
     if (/^activate\s+\S+$/.test(line) || /^deactivate\s+\S+$/.test(line)) continue;
     const note = /^Note\s+(left of|right of|over)\s+([\w\s,]+?)\s*:\s*(.+)$/.exec(line);
     if (note) {
@@ -3894,19 +3966,19 @@ function diagParseSeq(src){
       events.push({ kind: 'open', title: line.replace(/^(rect|loop|alt|opt|par|critical|break)\s*/, '').trim() || line.split(/\s+/)[0] });
       continue;
     }
-    if (/^(else|and|option)\b/.test(line)) { events.push({ kind: 'section', title: line }); continue; }
+    if (/^(else|and|option)\b/.test(line)) { if (!events.some(e => e.kind === 'open' && !e.closed)) return null; events.push({ kind: 'section', title: line }); continue; }
     if (line === 'end' || line === '}') { events.push({ kind: 'close' }); continue; }
     if (line === 'deactivate') continue;
-    const msg = /^([\w$.-]+)\s*(<<->>|-?->>?|-->|-x|-\))\s*([+-]?)([\w$.-]+)([+-]?)\s*:\s*(.*)$/.exec(line);
+    const msg = /^([\w$.]+)\s*(<<->>|-->>|->>|>>|-->|->|--x|-x|--\)|-\))\s*([+-]?)([\w$.]+)([+-]?)\s*:\s*(.*)$/.exec(line);
     if (msg) {
       if (!ai.has(msg[1])) actorOf(msg[1]);
       if (!ai.has(msg[4])) actorOf(msg[4]);
       const op = msg[2];
       const kind = op === '-x' ? 'cross' : op === '-)' ? 'arrow' : op === '-->' || op === '-->>' ? 'dashed' : 'solid';
-      const openArrow = op === '-)' || op === '->' || op === '-->';
+      const openArrow = !isZen && (op === '-)' || op === '->' || op === '-->');
       events.push({ kind: 'msg', from: ai.get(msg[1]), to: ai.get(msg[4]),
         text: diagStripBr(msg[6].trim()), style: kind, openArrow,
-        act: [msg[3] === '+', msg[5] === '+'], num: autonumber ? ++auto : null });
+        act: { to: msg[3] || null, from: msg[5] || null }, num: autonumber ? ++auto : null });
       continue;
     }
     // ZenUML: A->B: text без пробелов
@@ -3914,7 +3986,7 @@ function diagParseSeq(src){
     if (z) {
       if (!ai.has(z[1])) actorOf(z[1]);
       if (!ai.has(z[2])) actorOf(z[2]);
-      events.push({ kind: 'msg', from: ai.get(z[1]), to: ai.get(z[2]), text: diagStripBr(z[3].trim()), style: 'solid', openArrow: true, act: [false, false], num: autonumber ? ++auto : null });
+      events.push({ kind: 'msg', from: ai.get(z[1]), to: ai.get(z[2]), text: diagStripBr(z[3].trim()), style: 'solid', openArrow: true, act: { to: null, from: null }, num: autonumber ? ++auto : null });
       continue;
     }
     return null; // непонятная строка — исходник
@@ -3922,64 +3994,75 @@ function diagParseSeq(src){
   if (!actors.length) return null;
   // --- раскладка ---
   const scene = new DiagScene();
-  const colW = actors.map(a => Math.max(4, diagWidest(diagWrap(a.label, DIAG_LABEL_WRAP)) + 2));
+  const colW = actors.map(a => Math.max(6, diagWidest(diagWrap(a.label, DIAG_LABEL_WRAP)) + 4));
+  const colGap = 4;
+  // подписи сообщений растягивают колонки между участниками
+  for (const ev of events) {
+    if (ev.kind !== 'msg' || ev.from === ev.to) continue;
+    const a = Math.min(ev.from, ev.to), b = Math.max(ev.from, ev.to);
+    const need = diagWidest(diagWrap(ev.text, 24)) + 4;
+    let span = colGap * (b - a);
+    for (let u = a; u <= b; u++) span += colW[u];
+    if (span < need) {
+      const extra = need - span;
+      colW[a] += Math.ceil(extra / 2);
+      colW[b] += Math.floor(extra / 2);
+    }
+  }
   const colX = [];
   let x = 1;
-  for (const w of colW) { colX.push(x + w / 2); x += w + 4; }
+  for (const w of colW) { colX.push(x + w / 2); x += w + colGap; }
   const colCenter = u => colX[u];
   const colLeft = u => colX[u] - colW[u] / 2;
   scene.w = Math.max(1, x - 2);
-  // глубина активаций по +/-
-  const depth = new Array(actors.length).fill(0);
-  const actRows = []; // [actor, fromRow, toRow] — заполняется вторым проходом
+  // активации: + открывает полосу на участнике, − закрывает
+  const actOpen = actors.map(() => []);
+  const acts = [];
   const openStack = [];
-  let y = 3;
+  let y = 4;
+  const gapStep = 2; // roomy: просторные ленты эталона
   const rows = [];
   for (const ev of events) {
     if (ev.kind === 'msg') {
-      if (ev.act[0]) { depth[ev.from]++; actRows.push([ev.from, y]); }
-      rows.push({ y, ev });
-      if (ev.act[1]) { depth[ev.to]++; actRows.push([ev.to, y, true]); }
       const lines = diagWrap(ev.text, 24);
-      y += Math.max(2, lines.length + 1);
-      // закрывающая активация рисуется на этой же строке
-      if (ev.act[1] === false) {} // no-op
+      const arrowY = y + Math.max(1, lines.length);
+      rows.push({ y: arrowY, ev });
+      // как в mermaid: «+» после стрелки активирует получателя, «−» —
+      // закрывает активацию отправителя
+      if (ev.act.to === '+') actOpen[ev.to].push(arrowY);
+      else if (ev.act.to === '-' && actOpen[ev.from].length) acts.push([ev.from, actOpen[ev.from].pop(), arrowY]);
+      if (ev.act.from === '+') actOpen[ev.from].push(arrowY);
+      else if (ev.act.from === '-' && actOpen[ev.to].length) acts.push([ev.to, actOpen[ev.to].pop(), arrowY]);
+      y = arrowY + 1 + gapStep;
     } else if (ev.kind === 'note') {
       const lines = diagWrap(ev.text, 24);
-      rows.push({ y, ev, lines });
-      y += lines.length + 2;
+      rows.push({ y: y + 1, ev, lines });
+      y += lines.length + 1 + gapStep;
     } else if (ev.kind === 'open') {
-      openStack.push({ y0: y - 1, title: ev.title });
-      y += 1;
+      openStack.push({ y0: y, title: ev.title });
+      y += 1 + gapStep;
     } else if (ev.kind === 'section') {
+      if (!openStack.length) return null; // секция без кадра — исходник
       rows.push({ y, ev, lines: diagWrap(ev.title, 24) });
-      y += 2;
+      y += 1 + gapStep;
     } else if (ev.kind === 'close') {
       const f = openStack.pop();
-      if (f) { f.y1 = y; frames2.push(f); }
-      y += 1;
+      if (!f) return null; // end без кадра — исходник
+      f.y1 = y - gapStep;
+      frames2.push(f);
+      y += 1 + gapStep;
     }
   }
-  // незакрытые рамки закрываются в конец
-  while (openStack.length) { const f = openStack.pop(); f.y1 = y; frames2.push(f); }
-  // активации: пары +/−
-  const acts = [];
-  const pend = new Map();
-  for (const r of actRows) {
-    if (r.length === 2) {
-      if (!pend.has(r[0])) pend.set(r[0], []);
-      pend.get(r[0]).push(r[1]);
-    } else {
-      const arr = pend.get(r[0]);
-      if (arr && arr.length) acts.push([r[0], arr.pop(), r[1]]);
-    }
+  if (openStack.length) return null; // незакрытый кадр — исходник (как в эталоне)
+  for (let u = 0; u < actors.length; u++) {
+    while (actOpen[u].length) acts.push([u, actOpen[u].pop(), y - gapStep]);
   }
   scene.h = y + 1;
   const dim = { dim: true };
   // рамки
   for (const f of frames2) {
     scene.rect(0.5, f.y0, scene.w - 1, f.y1 - f.y0, 0.3, true);
-    if (f.title) scene.text(2, f.y0 + 1, f.title, { anchor: 'start', dim: true });
+    if (f.title) scene.text(2, f.y0 + 1.5, f.title, { anchor: 'start', dim: true });
   }
   // строки сообщений и заметки
   for (const r of rows) {
@@ -3987,7 +4070,7 @@ function diagParseSeq(src){
       const ev = r.ev;
       const x1 = colCenter(ev.from), x2 = colCenter(ev.to);
       const lines = diagWrap(ev.text, 24);
-      for (let li = 0; li < lines.length; li++) scene.text((x1 + x2) / 2, r.y - lines.length + li, (ev.num ? ev.num + '. ' : '') + lines[li]);
+      for (let li = 0; li < lines.length; li++) scene.text((x1 + x2) / 2, r.y - lines.length + li + 0.5, (ev.num ? ev.num + '. ' : '') + lines[li]);
       const heads = ev.style === 'cross' ? [false, false] : [false, !(ev.openArrow)];
       if (ev.style === 'cross') {
         scene.line(x1, r.y, x2 - Math.sign(x2 - x1) * 0.4, r.y, 1, false);
@@ -3997,7 +4080,7 @@ function diagParseSeq(src){
         scene.line(cx - 0.3, r.y + 0.3, cx + 0.3, r.y - 0.3, 1);
       } else {
         scene.line(x1, r.y, x2, r.y, ev.style === 'dashed' ? 1 : 1, ev.style === 'dashed');
-        if (heads[1]) scene.arrowTips([[x2, r.y], [x1, r.y]], [false, true]);
+        if (heads[1]) scene.arrowTips([[x1, r.y], [x2, r.y]], [false, true]);
         else if (ev.openArrow) {
           // открытый наконечник — две линии под углом
           const s = Math.sign(x2 - x1) || 1;
@@ -4019,12 +4102,12 @@ function diagParseSeq(src){
       scene.rect(nx, r.y - 1, w, r.lines.length + 1, 0.2);
       for (let li = 0; li < r.lines.length; li++) scene.text(nx + w / 2, r.y + li - 0.5 + 0.5, r.lines[li], dim);
     } else if (r.ev.kind === 'section') {
-      for (let li = 0; li < r.lines.length; li++) scene.text(2, r.y + li, r.lines[li], { anchor: 'start', bold: true });
+      for (let li = 0; li < r.lines.length; li++) scene.text(2, r.y + li + 0.5, r.lines[li], { anchor: 'start', bold: true });
     }
   }
   // activations: полосы на линиях жизни
   for (const [u, y0, y1] of acts) {
-    scene.rect(colCenter(u) - 0.5, y0 - 1, 1, (y1 || y0 + 1) - y0 + 1, 0.15);
+    scene.rect(colCenter(u) - 0.5, y0 - 0.5, 1, Math.max(1, y1 - y0 + 1), 0.15);
   }
   // линии жизни и шапки участников
   const bottom = scene.h - 1;
@@ -4033,7 +4116,7 @@ function diagParseSeq(src){
     const lines = diagWrap(actors[u].label, DIAG_LABEL_WRAP);
     const bw = Math.max(4, diagWidest(lines) + 2);
     scene.rect(colCenter(u) - bw / 2, 0.5, bw, 2, 0.3);
-    for (let li = 0; li < lines.length; li++) scene.text(colCenter(u), 1 + li, lines[li]);
+    for (let li = 0; li < lines.length; li++) scene.text(colCenter(u), 1.5 + li, lines[li]);
     scene.rect(colCenter(u) - bw / 2, bottom - 1, bw, 2, 0.3);
     for (let li = 0; li < lines.length; li++) scene.text(colCenter(u), bottom + li, lines[li]);
   }
@@ -4055,14 +4138,19 @@ function diagParseMindmap(src){
     if (indent < rootDepth) return null;
     let body = raw.trim();
     let shape = 'rect', label = body;
-    const m = /^((?:\)\)|\)|\()|(\[|\{))?/.exec(body);
+    // обрамление стоит после идентификатора: root((мир)), id[текст];
+    // длинные открыватели проверяются раньше коротких
     const shapes = [
-      [/^\(\((.*)\)\)$/, 'circle'], [/^\)\)(.*)\(\($/, 'bang'], [/^\)\((.*)\($/, 'cloud'],
-      [/^\{\{(.*)\}\}$/, 'hexagon'], [/^\((.*)\)$/, 'rounded'], [/^\[(.*)\]$/, 'rect'], [/^\{(.*)\}$/, 'decision'],
+      ['((', '))', 'circle'], ['))', '((', 'bang'], ['{{', '}}', 'hexagon'],
+      ['[', ']', 'rect'], ['(', ')', 'rounded'], [')', '(', 'cloud'],
     ];
-    for (const [re, sh] of shapes) {
-      const mm = re.exec(body);
-      if (mm) { shape = sh; label = mm[1]; break; }
+    for (const [open, close, sh] of shapes) {
+      const o = body.indexOf(open);
+      if (o === -1) continue;
+      const c = body.indexOf(close, o + open.length);
+      if (c === -1) continue;
+      shape = sh; label = body.slice(o + open.length, c);
+      break;
     }
     label = diagStripBr(label.trim());
     if (!label) return null;
@@ -4071,19 +4159,22 @@ function diagParseMindmap(src){
   }
   if (!nodes.length || nodes[0].depth !== 0) return null;
   const scene = new DiagScene();
-  const rowH = 2;
-  // x-позиции уровней: ширины родителей + 4
+  const rowH = 3;
+  // ширины узлов и позиции уровней: ширина самого широкого узла уровня + 4
+  const nodeLines = nodes.map(nd => diagWrap(nd.label, DIAG_LABEL_WRAP));
+  const nodeW = nodeLines.map(lines => diagWidest(lines) + 2);
   const maxDepth = Math.max(...nodes.map(nd => nd.depth));
   const levelX = [];
   let lx = 1;
   for (let d = 0; d <= maxDepth; d++) {
     levelX.push(lx);
-    const widest = Math.max(6, ...nodes.filter(nd => nd.depth === d).map(nd => diagWidest(diagWrap(nd.label, DIAG_LABEL_WRAP))));
+    let widest = 4;
+    for (let i = 0; i < nodes.length; i++) if (nodes[i].depth === d) widest = Math.max(widest, nodeW[i]);
     lx += widest + 4;
   }
   scene.w = lx;
   scene.h = nodes.length * rowH + 1;
-  const yOf = i => 1 + i * rowH + 0.5;
+  const yOf = i => 1.5 + i * rowH; // центр строки узла
   // родители по стеку глубин
   const parentOf = [];
   const stack = [];
@@ -4093,32 +4184,33 @@ function diagParseMindmap(src){
     parentOf.push(stack.length ? stack[stack.length - 1].i : -1);
     stack.push({ depth: nd.depth, i });
   }
-  // направляющие дерева: elbow от родителя к ребёнку
-  const guides = []; // [xParent, yParent, xChild, yChild]
+  // направляющие дерева: elbow от правого края родителя к левому краю ребёнка
   for (let i = 0; i < nodes.length; i++) {
     const p = parentOf[i];
     if (p === -1) continue;
-    guides.push([levelX[nodes[p].depth] + 1, yOf(p), levelX[nodes[i].depth] + 0.5, yOf(i)]);
-  }
-  for (const [x1, y1, x2, y2] of guides) {
+    const x1 = levelX[nodes[p].depth] + nodeW[p];
+    const y1 = yOf(p);
+    const x2 = levelX[nodes[i].depth];
+    const y2 = yOf(i);
     if (Math.abs(y1 - y2) < 0.6) { scene.line(x1, y1, x2, y2, 1, true); continue; }
-    scene.curve([[x1, y1], [x2 - 0.7, y1], [x2 - 0.7, y2], [x2, y2]], 0.5, 1, true);
+    scene.curve([[x1, y1], [x2 - 0.8, y1], [x2 - 0.8, y2], [x2, y2]], 0.5, 1, true);
   }
   for (let i = 0; i < nodes.length; i++) {
     const nd = nodes[i];
-    const lines = diagWrap(nd.label, DIAG_LABEL_WRAP);
-    const w = diagWidest(lines) + 2;
-    const h = lines.length + 0.6;
+    const lines = nodeLines[i];
+    const w = nodeW[i];
+    const h = lines.length + 1;
     const x = levelX[nd.depth];
-    const y = yOf(i) - 0.5;
+    const y = yOf(i) - h / 2;
     const sh = nd.shape === 'circle' ? 'oval' : nd.shape === 'decision' ? 'hex'
       : nd.shape === 'bang' ? 'subroutine' : nd.shape === 'cloud' ? 'cloud' : nd.shape === 'rounded' ? 'stadium' : 'rect';
-    if (sh === 'oval') scene.oval(x + w / 2, y + h / 2, w / 2, h / 2);
+    if (sh === 'oval') scene.oval(x + w / 2, yOf(i), w / 2, h / 2);
     else if (sh === 'hex') scene.poly([[x + 1.2, y], [x + w - 1.2, y], [x + w, y + h / 2], [x + w - 1.2, y + h], [x + 1.2, y + h], [x, y + h / 2]]);
     else if (sh === 'subroutine') { scene.rect(x, y, w, h, 0.2); scene.rect(x + 0.5, y, w - 1, h, 0.2); }
-    else if (sh === 'cloud') scene.oval(x + w / 2, y + h / 2, w / 2, h / 2);
+    else if (sh === 'cloud') scene.oval(x + w / 2, yOf(i), w / 2, h / 2);
     else scene.rect(x, y, w, h, nd.shape === 'rounded' || nd.shape === 'stadium' ? h / 2 : 0.2);
-    for (let li = 0; li < lines.length; li++) scene.text(x + w / 2, y + 0.5 + li + 0.5 - 0.5, lines[li]);
+    const y0 = yOf(i) - (lines.length - 1) / 2;
+    for (let li = 0; li < lines.length; li++) scene.text(x + w / 2, y0 + li, lines[li]);
   }
   return { scene };
 }
@@ -4128,11 +4220,12 @@ function diagParseGitgraph(src){
   const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
   if (!/^gitGraph/.test(lines[0] || '')) return null;
   const commits = []; // {lane, x, id, tag, kind: 'commit'|'merge'|'start'}
-  let lane = 0, laneCount = 1, x = 0;
+  let lane = 0, laneCount = 1, x = 6;
+  const colGap = 6, laneGap = 5; // roomy эталона
   const branchIds = new Map(); // ветка → её последний x (для merge-дуги)
   let curBranch = 'main';
   branchIds.set('main', { lane: 0, x: -1 });
-  const laneY = l => 1 + l * 3;
+  const laneY = l => 2.5 + l * laneGap;
   for (let k = 1; k < lines.length; k++) {
     const line = lines[k];
     let m;
@@ -4158,7 +4251,7 @@ function diagParseGitgraph(src){
       if (midm) mid = midm[1] || midm[2];
       const mtagm = /(?:^|\s)tag:\s*(?:"([^"]*)"|(\S+))/.exec(opts2);
       if (mtagm) mtag = mtagm[1] || mtagm[2];
-      x += 4;
+      x += colGap;
       commits.push({ lane: branchIds.get(curBranch).lane, x, id: mid, tag: mtag, kind: 'merge', fromLane: b.lane, fromX: b.x });
       branchIds.get(curBranch).x = x;
       continue;
@@ -4174,7 +4267,7 @@ function diagParseGitgraph(src){
       if (tm) type = tm[1];
       if (type === 'REVERSE' || type === 'HIGHLIGHT') return null; // честно: исходник
       const b = branchIds.get(curBranch);
-      x += 4;
+      x += colGap;
       commits.push({ lane: b.lane, x, id, tag, kind: 'commit' });
       b.x = x;
       continue;
@@ -4184,7 +4277,7 @@ function diagParseGitgraph(src){
   if (!commits.length) return null;
   const scene = new DiagScene();
   scene.w = x + 4;
-  scene.h = laneCount * 3 + 2;
+  scene.h = 2.5 + (laneCount - 1) * laneGap + 4;
   // линии-полосы веток
   for (let l = 0; l < laneCount; l++) {
     const xs = commits.filter(c => c.lane === l).map(c => c.x);
@@ -4198,10 +4291,10 @@ function diagParseGitgraph(src){
       const fy = laneY(c.fromLane);
       scene.curve([[c.fromX + 2, fy], [c.x - 2, fy], [c.x, y]], DIAG_BEND, 1, true);
     }
-    scene.oval(c.x, y, 0.55, 0.55);
-    if (c.kind === 'merge') scene.oval(c.x, y, 0.3, 0.3);
-    if (c.id) scene.text(c.x, y - 1.2, c.id, { dim: true });
-    if (c.tag) scene.text(c.x, y + 1.3, c.tag, { dim: true });
+    scene.oval(c.x, y, 0.5, 0.25);
+    if (c.kind === 'merge') scene.oval(c.x, y, 0.25, 0.125);
+    if (c.id) scene.text(c.x, y - 1.5, c.id, { dim: true });
+    if (c.tag) scene.text(c.x, y + 1.5, c.tag, { dim: true });
   }
   return { scene };
 }
@@ -4424,23 +4517,24 @@ function diagParseGantt(src){
   const axisW = Math.max(20, Math.min(100, span * 2));
   const scale = axisW / Math.max(1, span);
   const scene = new DiagScene();
+  const gx = 4; // левое поле: подпись первой даты не обрезается краем канвы
   const titleLines = title ? diagWrap(title, DIAG_TITLE_WRAP) : [];
   let y = 1;
-  for (const t of titleLines) scene.text(axisW / 2, y++, t, { bold: true });
+  for (const t of titleLines) scene.text(gx + axisW / 2, y++, t, { bold: true });
   // шкала: подписи дат каждые ~две недели
   const tickStep = Math.max(1, Math.round(span / Math.max(3, Math.floor(axisW / 14))));
   const tickY = y + 0.5;
   for (let d = minStart; d <= maxEnd; d += tickStep) {
-    const tx = (d - minStart) * scale;
-    scene.line(tx, tickY + 0.5, tx, scene.hHint || tickY + 1, 1);
+    const tx = gx + (d - minStart) * scale;
+    scene.line(tx, tickY + 0.5, tx, tickY + 1, 1);
     scene.text(tx, tickY, diagISOFromDays(d).slice(5), { dim: true });
   }
-  scene.line(0, tickY + 1, axisW, tickY + 1, 1);
+  scene.line(gx, tickY + 1, gx + axisW, tickY + 1, 1);
   y = tickY + 2.5;
   let lastSection = null;
   for (const t of tasks) {
     if (t.section !== lastSection) { scene.text(1, y, t.section, { anchor: 'start', bold: true }); y += 2; lastSection = t.section; }
-    const x0 = (t.start - minStart) * scale;
+    const x0 = gx + (t.start - minStart) * scale;
     if (t.milestone) {
       scene.fillPoly([[x0, y - 0.8], [x0 + 0.8, y], [x0, y + 0.8], [x0 - 0.8, y]]);
     } else {
@@ -4451,7 +4545,7 @@ function diagParseGantt(src){
     scene.text(x0 + 1, y + 1.4, t.name, { anchor: 'start', dim: true });
     y += 3;
   }
-  scene.w = axisW + 10;
+  scene.w = axisW + 14;
   scene.h = y;
   return { scene };
 }
@@ -4519,7 +4613,7 @@ function diagCellU(fs){
   try {
     if (!diagCellU.ctx) diagCellU.ctx = document.createElement('canvas').getContext('2d');
     if (diagCellU.ctx) {
-      diagCellU.ctx.font = DIAG_CANVAS_UNIT_FONT * fs + 'px ' + DIAG_FONT_FAMILY;
+      diagCellU.ctx.font = fs + 'px ' + DIAG_FONT_FAMILY;
       const wM = diagCellU.ctx.measureText('M').width;
       if (wM > 0) u = Math.max(6, wM);
     }
@@ -4637,6 +4731,7 @@ const STYLE = [
    под прозрачным textarea), чтобы нейтральные знаки не перемешивались с текстом */
 '.md-editor-mirror { position:absolute; top:0; left:0; right:0; bottom:0; overflow:hidden; pointer-events:none; user-select:none; white-space:pre-wrap; overflow-wrap:break-word; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; color:var(--md-text); visibility:hidden; z-index:0; }',
 '.md-editor-mirror .md-bidi-token { unicode-bidi: isolate; direction: ltr; }',
+'.md-editor-measure { position:absolute; top:0; left:0; visibility:hidden; pointer-events:none; z-index:-1; white-space:pre-wrap; overflow-wrap:break-word; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; box-sizing:border-box; }',
 '.md-bidi-editor .md-editor { color:transparent; caret-color:var(--md-text); background:transparent; }',
 '.md-bidi-editor .md-editor-mirror { visibility:visible; }',
 /* превью: контент на карточке поверх приглушённой подложки */
@@ -4659,6 +4754,7 @@ const STYLE = [
 '.md-preview-content .md-math-svg line, .md-preview-content .md-math-svg path { stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; }',
 /* диаграммы: canvas по векторной сцене; не влезла — горизонтальная прокрутка */
 '.md-preview-content md-diagram { display:block; text-align:center; overflow-x:auto; padding:6px 0; scrollbar-width:thin; }',
+'.md-preview-content canvas.md-diagram-canvas { display:block; margin:6px auto; max-width:100%; }',
 '.md-preview-content blockquote { border-inline-start:3px solid #cbd5e1; background:var(--md-surface); border-start-start-radius:0; border-end-start-radius:0; border-start-end-radius:8px; border-end-end-radius:8px; padding:8px 16px; color:var(--md-muted); margin:0 0 16px; }',
 '.md-preview-content table { border-collapse:collapse; margin:0 0 16px; }',
 '.md-preview-content th, .md-preview-content td { border:1px solid var(--md-border); padding:6px 13px; }',
@@ -4732,6 +4828,30 @@ function previewTopToLine(anchors, top, totalLines){
   if (!b) return a.line;
   const span = b.top - a.top;
   return a.line + (span > 0 ? (top - a.top) / span : 0) * (b.line - a.line);
+}
+
+// Строка исходника, на которую приходится верх окна редактора: у textarea
+// длинные строки переносятся, поэтому scrollTop/lineHeight врёт. tops/bottoms —
+// реальные вертикальные границы каждой строки в скрытом измерителе.
+function editorLineAtScroll(metrics, scrollTop){
+  const { tops, bottoms, padTop } = metrics;
+  if (!tops.length) return 0;
+  const target = scrollTop + padTop;
+  let lo = 0, hi = tops.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (tops[mid] <= target + 0.5) lo = mid; else hi = mid - 1;
+  }
+  const h = Math.max(1, bottoms[lo] - tops[lo]);
+  return lo + Math.max(0, Math.min(1, (target - tops[lo]) / h));
+}
+// Обратное: scrollTop редактора, при котором строка line стоит у верхнего края
+function editorScrollForLine(metrics, line){
+  const { tops, bottoms, padTop } = metrics;
+  if (!tops.length) return 0;
+  const i = Math.max(0, Math.min(tops.length - 1, Math.floor(line)));
+  const f = Math.max(0, line - i);
+  return Math.max(0, tops[i] + f * (bottoms[i] - tops[i]) - padTop);
 }
 
 /* ===== Компонент ===== */
@@ -4836,7 +4956,9 @@ class MdEditor {
     this.editor.spellcheck = false;
     this.linterPanel = mk('md-linter-panel');
     this.statusPill = mk('md-status-pill');
-    this.editorWrap.append(this.mirror, this.editor);
+    this.lineMeasure = mk('md-editor-measure');
+    this.lineMeasure.setAttribute('aria-hidden', 'true');
+    this.editorWrap.append(this.mirror, this.lineMeasure, this.editor);
     this.editorContainer.append(this.editorWrap, this.linterPanel, this.statusPill);
 
     this.previewContainer = mk('md-preview-container');
@@ -4987,6 +5109,7 @@ class MdEditor {
   }
   _renderPreview(text){
     this._anchorsCache = null;
+    this._lineMetricsCache = null;
     this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text, {
       srcLines: true,
       hooks: { math: this.mathRender, diagram: this.diagramRender },
@@ -5009,7 +5132,7 @@ class MdEditor {
       try { src = decodeURIComponent(el.getAttribute('data-src') || ''); } catch (e) { src = ''; }
       const res = src ? diagramScene(src) : null;
       if (!res) { el.remove(); return; }
-      const cv = diagRenderCanvas(res.scene, U, color);
+      const cv = diagRenderCanvas(res.scene, U, color, fs);
       el.replaceWith(cv);
     });
   }
@@ -5137,6 +5260,37 @@ class MdEditor {
     this._anchorsCache = list;
     return list;
   }
+  // метрики строк textarea: каждая исходная строка — отдельный блок
+  // измерителя с той же шириной/шрифтом; высота блока учитывает переносы
+  _editorLineMetrics(){
+    const text = this.editor.value;
+    const w = this.editor.clientWidth;
+    const cs = getComputedStyle(this.editor);
+    const key = w + '|' + cs.fontFamily + '|' + cs.fontSize + '|' + cs.lineHeight;
+    if (this._lineMetricsCache && this._lineMetricsCache.key === key &&
+        this._lineMetricsCache.text === text) return this._lineMetricsCache;
+    const el = this.lineMeasure;
+    if (!el || !w) return null;
+    el.style.width = w + 'px';
+    const lines = text.split('\n');
+    const frag = document.createDocumentFragment();
+    const divs = new Array(lines.length);
+    for (let i = 0; i < lines.length; i++) {
+      const d = document.createElement('div');
+      d.textContent = lines[i] || '\u200b';
+      divs[i] = d;
+      frag.appendChild(d);
+    }
+    el.replaceChildren(frag);
+    const tops = new Array(lines.length), bottoms = new Array(lines.length);
+    for (let i = 0; i < divs.length; i++) {
+      tops[i] = divs[i].offsetTop;
+      bottoms[i] = tops[i] + (divs[i].offsetHeight || 1);
+    }
+    const padTop = parseFloat(cs.paddingTop) || 0;
+    this._lineMetricsCache = { key, text, lines, tops, bottoms, padTop };
+    return this._lineMetricsCache;
+  }
   _setScroll(el, top){
     const v = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, top));
     this._lockedScroll = el;
@@ -5155,11 +5309,13 @@ class MdEditor {
     if (ed.scrollTop <= 0) { this._setScroll(c, 0); return; }
     const anchors = this._anchors();
     if (!anchors.length) return;
-    const total = ed.value.split('\n').length;
+    const lm = this._editorLineMetrics();
+    const total = lm ? lm.lines.length : ed.value.split('\n').length;
     const maxPv = c.scrollHeight - c.clientHeight;
     // редактор досмотрен до конца — превью тоже до конца
     if (maxEd > 0 && ed.scrollTop >= maxEd - 1) { this._setScroll(c, maxPv); return; }
-    const line = Math.min(total - 1, ed.scrollTop / this._lineHeight());
+    const line = lm ? editorLineAtScroll(lm, ed.scrollTop)
+      : Math.min(total - 1, ed.scrollTop / this._lineHeight());
     const bottomTop = maxPv - this.preview.offsetTop;
     this._setScroll(c, this.preview.offsetTop + lineToPreviewTop(anchors, line, total, bottomTop));
   }
@@ -5177,9 +5333,10 @@ class MdEditor {
     const maxEd = ed.scrollHeight - ed.clientHeight;
     // превью досмотрено до конца — редактор тоже до конца
     if (maxPv > 0 && c.scrollTop >= maxPv - 1) { this._setScroll(ed, maxEd); return; }
-    const total = ed.value.split('\n').length;
+    const lm = this._editorLineMetrics();
+    const total = lm ? lm.lines.length : ed.value.split('\n').length;
     const line = previewTopToLine(anchors, c.scrollTop - this.preview.offsetTop, total);
-    this._setScroll(ed, line * this._lineHeight());
+    this._setScroll(ed, lm ? editorScrollForLine(lm, line) : line * this._lineHeight());
   }
   _syncAfterRender(){
     this._anchorsCache = null;
@@ -5189,6 +5346,7 @@ class MdEditor {
   }
   _onPaneResize(){
     this._anchorsCache = null;
+    this._lineMetricsCache = null;
     clearTimeout(this._resizeTimer);
     this._resizeTimer = setTimeout(() => {
       if (this._syncEnabled() && this.editor.scrollTop > 0) this._syncFromEditor();
@@ -5499,7 +5657,7 @@ class MdEditorElement extends HTMLElement {
 if (global.customElements && !customElements.get('md-editor'))
   customElements.define('md-editor', MdEditorElement);
 
-const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, mathParse, mathLayoutBox, diagramScene, diagLayout, diagParseFlow, diagParseState, diagParseER, diagParseClass, diagParseSeq, _setMathMeasurer: fn => { mathMeasurer = fn; }, _boot: boot };
+const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, editorLineAtScroll, editorScrollForLine, mathParse, mathLayoutBox, diagramScene, diagLayout, diagParseFlow, diagParseState, diagParseER, diagParseClass, diagParseSeq, _setMathMeasurer: fn => { mathMeasurer = fn; }, _boot: boot };
 global.MdEditor = Object.assign(MdEditor, api, { mount });
 
 if (document.readyState === 'loading')

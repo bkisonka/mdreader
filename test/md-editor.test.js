@@ -859,6 +859,13 @@ async function main() {
     check('синк: хвост после последнего якоря тянется к низу', w.MdEditor.lineToPreviewTop(A, 19, 20, 400) === 400);
     check('синк: маппинг top→строка интерполяция', w.MdEditor.previewTopToLine(A, 120, 20) === 6);
     check('синк: маппинг top→строка за последним якорем', w.MdEditor.previewTopToLine(A, 500, 20) === 10);
+    // строки редактора с переносами: scrollTop → строка и обратно
+    const M = { tops: [20, 43, 66, 132], bottoms: [43, 66, 132, 155], padTop: 20 };
+    check('синк: верх редактора — первая строка', w.MdEditor.editorLineAtScroll(M, 0) === 0);
+    check('синк: вторая строка после переноса предыдущей', w.MdEditor.editorLineAtScroll(M, 23) === 1);
+    check('синк: середина перенесённой строки — дробная строка', Math.abs(w.MdEditor.editorLineAtScroll(M, 89) - (2 + 43 / 66)) < 0.01);
+    check('синк: строка → scrollTop с учётом переноса', Math.abs(w.MdEditor.editorScrollForLine(M, 2 + 43 / 66) - 89) < 0.01);
+    check('синк: нулевая строка — scrollTop 0', w.MdEditor.editorScrollForLine(M, 0) === 0);
     // синк включён в сплит-режиме, выключен в просмотре и на мобильной раскладке
     check('синк: включён по умолчанию', ed._syncEnabled() === true);
     ed.toggleView();
@@ -996,6 +1003,16 @@ async function main() {
     check('формулы: пустая строка в блоке — две формулы', (split.match(/MD-MATH/g) || []).length === 4);
     // pmatrix несёт свои скобки, cases — свою
     check('формулы: pmatrix со скобками', (() => { const b = w.MdEditor.mathLayoutBox('\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', 16); const g = b.ops.filter(o => o.op === 't').map(o => o.s); return g.includes('(') && g.includes(')'); })());
+    // скобки по центру содержимого, а не выше него
+    check('формулы: скобки pmatrix по центру выражения', (() => {
+      const b = w.MdEditor.mathLayoutBox('\\begin{pmatrix} a_{11} & a_{12} \\\\ a_{21} & a_{22} \\end{pmatrix}', 16);
+      const span = o => ({ top: o.y - o.size * 0.7, bot: o.y + o.size * 0.25 });
+      const dels = b.ops.filter(o => o.op === 't' && (o.s === '(' || o.s === ')')).map(span);
+      const rest = b.ops.filter(o => o.op === 't' && o.s !== '(' && o.s !== ')').map(span);
+      const dc = (Math.min(...dels.map(x => x.top)) + Math.max(...dels.map(x => x.bot))) / 2;
+      const cc = (Math.min(...rest.map(x => x.top)) + Math.max(...rest.map(x => x.bot))) / 2;
+      return Math.abs(dc - cc) < 1.5;
+    })());
     check('формулы: cases с фигурной скобкой', (() => { const b = w.MdEditor.mathLayoutBox('X = \\begin{cases} a & b \\\\ c & d \\end{cases}', 16); return b.ops.some(o => o.op === 't' && o.s === '{'); })());
     // многострочная подпись ребра не налезает на узел и не режется канвой
     const lb = w.MdEditor.diagramScene('flowchart TD\n    A[Начало] -->|одно два три четыре пять шесть семь восемь| B[Конец]');
@@ -1006,6 +1023,10 @@ async function main() {
     // $$-строка, закрывающая пару из абзаца, — его строка (порт closes_open_display)
     check('формулы: $$ закрывает пару абзаца', md('Text before.\n$$\\frac{a}{b}\n$$\nText after.', true).includes('<p>Text after.</p>'));
 
+
+    // незакрытый блок формулы — не рисунок, а текст (как в эталоне)
+    const unclosed = md('$$\nнезакрытый текст\n', true);
+    check('формулы: незакрытый блок остаётся текстом', !unclosed.includes('MD-MATH') && unclosed.includes('незакрытый текст'));
 
     /* --- тумблер: исходник вместо рисунка --- */
     ed.toggleMath();
@@ -1109,6 +1130,50 @@ async function main() {
     check('диаграммы: Note over A,B с запятой', !!w.MdEditor.diagramScene('sequenceDiagram\n    A->>+B: Раз\n    B-->>-A: Два\n    Note over A,B: Итог'));
     check('диаграммы: branch переключает ветку, merge с id', !!w.MdEditor.diagramScene('gitGraph\n    commit id: "A"\n    branch dev\n    commit id: "B"\n    checkout main\n    merge dev id: "M"\n    commit'));
     check('диаграммы: отрицательный pie — исходник (как в галерее)', w.MdEditor.diagramScene('pie title П\n    "Собаки" : -386') === null);
+
+    /* --- регрессии: цепочки рёбер, подграфы, просторная раскладка --- */
+    const chain = w.MdEditor.diagParseFlow('flowchart LR\n    A --> B --- C -.-> D ==> E');
+    check('диаграммы: цепочка из пяти узлов не теряет середину', chain.nodes.length === 5 && chain.edges.length === 4);
+    const sg2 = w.MdEditor.diagParseFlow('flowchart TB\n    c1 --> a2\n    subgraph one [Первый]\n    a1 --> a2\n    end');
+    check('диаграммы: заголовок подграфа из [..] и членство узла', sg2.clusters[0].label === 'Первый' && sg2.nodes[1].cluster === 0);
+    const one = w.MdEditor.diagramScene('flowchart TD\n    A --> B').scene;
+    const rA = one.items.find(i => i.op === 'rect');
+    check('диаграммы: просторный узел не сплющен', rA && rA.h >= 4);
+    const edge = one.items.find(i => i.op === 'curve');
+    const nodeBottom = rA.y + rA.h;
+    check('диаграммы: ребро выходит из центра нижней кромки', edge && Math.abs(edge.pts[0][1] - nodeBottom) < 0.01);
+    // цилиндр: подпись ниже верхнего овала, а не на нём
+    const cyl = w.MdEditor.diagramScene('flowchart TD\n    D[(База)]').scene;
+    const oval = cyl.items.find(i => i.op === 'oval');
+    const cylText = cyl.texts.find(t => t.s === 'База');
+    check('диаграммы: подпись цилиндра под верхним овалом', oval && cylText && cylText.y > oval.cy + oval.ry);
+    // последовательность: оператор -->> не превращает B в участника «B-»
+    const seq = w.MdEditor.diagramScene('sequenceDiagram\n    participant A as Алиса\n    participant B as Боб\n    A->>+B: Привет\n    B-->>-A: Пока');
+    const seqTexts = seq.scene.texts.map(t => t.s);
+    check('диаграммы: -->> не создаёт лишнего участника', seqTexts.includes('Алиса') && seqTexts.includes('Боб') && !seqTexts.includes('B-'));
+    // mindmap: root((мир)) — круг с подписью «мир»
+    const mm = w.MdEditor.diagramScene('mindmap\n    root((мир))\n        Европа').scene;
+    check('диаграммы: mindmap снимает обрамление после id', mm.texts.some(t => t.s === 'мир') && mm.items.some(i => i.op === 'oval'));
+    // фигуры не уезжают в отрицательные координаты (левый край не обрезан)
+    for (const dir of ['TD', 'BT', 'LR', 'RL']) {
+      const sc = w.MdEditor.diagramScene('flowchart ' + dir + '\n    A[Сверху вниз] --> B[против гравитации]').scene;
+      const bad = sc.items.some(i => (i.op === 'rect' || i.op === 'curve') && ((i.x !== undefined && i.x < 0) || (i.pts && i.pts.some(p => p[0] < 0 || p[1] < 0))));
+      check('диаграммы: левый край фигур не обрезан (' + dir + ')', !bad);
+    }
+    // подпись первой даты ганта не уезжает за левый край канвы
+    const gt = w.MdEditor.diagramScene('gantt\n    dateFormat YYYY-MM-DD\n    section A\n    Задача :a1, 2024-01-01, 5d').scene;
+    check('диаграммы: подписи ганта в границах канвы', gt.texts.every(t => t.x >= 0 && t.x <= gt.w));
+
+    // намеренно сломанные схемы галереи — исходник
+    check('диаграммы: петля на себя — исходник', w.MdEditor.diagramScene('graph TD\n    A --> A') === null);
+    check('диаграммы: незакрытый loop — исходник', w.MdEditor.diagramScene('sequenceDiagram\n    loop раз\n        Alice->>Bob: без конца') === null);
+    // ZenUML из галереи (включая асинхронное >>) даёт сцену
+    check('диаграммы: ZenUML с >> разбирается', !!w.MdEditor.diagramScene('zenuml\n    Alice->Bob: Привет\n    Bob->Alice: Привет!\n    Alice>>Bob: Асинхронно'));
+    // класс: имя класса остаётся в блоке, треугольник наследования — у родителя
+    const cl = w.MdEditor.diagParseClass('classDiagram\n    Shape <|-- Square\n    Square *-- Line\n    class BankAccount{\n        +String owner\n    }');
+    check('диаграммы: класс с членами сохраняет имя', cl.nodes.some(n => n.label.startsWith('BankAccount\n')));
+    const inh = cl.edges.find(e => e.start === 'triangle');
+    check('диаграммы: наследование треугольником у родителя', inh && cl.nodes[inh.from].label === 'Shape' && inh.end === 'none');
 
     /* --- классDef/style пропускаются --- */
     const styled = w.MdEditor.diagramScene('flowchart TD\n    A --> B\n    classDef red fill:#f99;\n    style A color:red');
