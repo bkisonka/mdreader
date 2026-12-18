@@ -46,6 +46,7 @@
 
 <script>
   // Интеграция с компонентом через md-ready: счётчик символов/слов в шапке.
+  // Подпись бренда, счётчик и <html lang> следуют за переключателем Ru/En.
   const plural = (n, one, few, many) => {
     const a = n % 10, b = n % 100;
     if (a === 1 && b !== 11) return one;
@@ -94,10 +95,20 @@
     const update = (text) => {
       const chars = text.length;
       const words = text.trim() ? text.trim().split(/\s+/).length : 0;
-      el.textContent = chars + ' ' + plural(chars, 'символ', 'символа', 'символов') +
-        ' · ' + words + ' ' + plural(words, 'слово', 'слова', 'слов');
+      el.textContent = ed.lang === 'en'
+        ? chars + ' ' + (chars === 1 ? 'character' : 'characters') +
+          ' · ' + words + ' ' + (words === 1 ? 'word' : 'words')
+        : chars + ' ' + plural(chars, 'символ', 'символа', 'символов') +
+          ' · ' + words + ' ' + plural(words, 'слово', 'слова', 'слов');
     };
-    update(ed.getValue());
+    const applyLang = () => {
+      document.documentElement.lang = ed.lang;
+      document.querySelector('.brand-sub').textContent =
+        ed.lang === 'en' ? 'Markdown editor' : 'Markdown-редактор';
+      update(ed.getValue());
+    };
+    applyLang();
+    ed.on('lang', applyLang);
     ed.on('change', update);
   });
 </script>

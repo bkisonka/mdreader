@@ -23,13 +23,15 @@
  *   data-md-dir    — направление текста: "ltr" (по умолчанию) или "rtl"; без атрибута — по первой букве текста
  *   data-md-storage="off" — отключить localStorage-персист
  *   data-md-key="k"       — свой ключ хранилища (по умолчанию md-editor-tabs-v3)
+ *   data-md-lang="en"     — язык интерфейса: "ru" (по умолчанию) или "en"
  *   value="..."           — исходный текст (если data-md-text нет)
  *
  * JS API:
- *   const ed = MdEditor.mount(el, { value, file, dir:'rtl', storage:false, storageKey });
+ *   const ed = MdEditor.mount(el, { value, file, dir:'rtl', lang:'en', storage:false, storageKey });
  *   ed.getValue(); ed.setValue(md);
  *   ed.toggleDir(); // направление текста документа: слева направо <-> справа налево
- *   ed.on('change'|'save'|'file-load'|'view', fn);
+ *   ed.toggleLang(); // язык интерфейса: ru <-> en
+ *   ed.on('change'|'save'|'file-load'|'view'|'lang', fn);
  *   ed.destroy();
  *
  * Событие хоста после монтирования (и для div, и для <md-editor>):
@@ -1264,7 +1266,7 @@ function parseMarkdown(text, opts){
 // что и парсер (mathSpan): линтер и рендер не расходятся в том, где формула.
 // Строка, в которой каждый непарный доллар стоит перед цифрой, — цены:
 // в отчёт не попадает. Заполняет zones (индексы в тексте) и inlineMath.
-function mathUnpaired(lines, fenced, math, zones, inlineMath){
+function mathUnpaired(lines, fenced, math, zones, inlineMath, lang){
   const starts = [];
   let acc = 0;
   for (const l of lines) { starts.push(acc); acc += l.length + 1; }
@@ -1317,13 +1319,13 @@ function mathUnpaired(lines, fenced, math, zones, inlineMath){
   perLine.forEach((arr, ln) => {
     if (arr.every(x => x.beforeDigit)) return; // строка цен: $5 и $10 — не формулы
     const why = arr[0].why;
-    out.push({ line: ln + 1, msg: why === 'closer' ? 'Непарный $ — закрывающий не найден'
-      : why === 'space' ? 'Непарный $ — пробел перед закрывающим (или это цена)'
-      : 'Непарный $ — сразу после закрывающего идёт цифра' });
+    out.push({ line: ln + 1, msg: why === 'closer' ? tr(lang, 'lint_dollar_closer')
+      : why === 'space' ? tr(lang, 'lint_dollar_space')
+      : tr(lang, 'lint_dollar_digit') });
   });
   return out;
 }
-function lint(text, info){
+function lint(text, info, lang){
   const issues = [];
   const lines = text.split('\n');
   // какие строки — внутри забора кода: из парсера, при его отсутствии — линейный скан
@@ -1353,30 +1355,30 @@ function lint(text, info){
   // не незакрытый код-спан, пробел на стыке строк — не хвостовой пробел
   const zones = [];
   const inlineMath = new Array(lines.length).fill(false);
-  const unpaired = mathUnpaired(lines, fenced, math, zones, inlineMath);
+  const unpaired = mathUnpaired(lines, fenced, math, zones, inlineMath, lang);
   lines.forEach((l, idx) => {
     const ln = idx + 1;
     if (fenced[idx] || (math && math[idx]) || inlineMath[idx]) return;
     const tw = (l.match(/[ \t]+$/) || [''])[0];
-    if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)', fix: true });
+    if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: tr(lang, 'lint_trailing'), fix: true });
     // экранированные кавычки (\`) — literal по спеке, в нечётность не играют
-    if (((l.replace(/\\./g, '').match(/`/g) || []).length) % 2 === 1) issues.push({ line: ln, type: 'warn', msg: 'Нечётное число обратных кавычек', fix: true });
+    if (((l.replace(/\\./g, '').match(/`/g) || []).length) % 2 === 1) issues.push({ line: ln, type: 'warn', msg: tr(lang, 'lint_backticks'), fix: true });
     // Ошибка — только решётки, за которыми сразу идёт текст (не пробел и не другая
     // решётка): исключение '#' в классе не даёт жадной регулярке откатиться до
     // одной решётки и ложно флаговать ## / ###### с пробелом
     const hm = l.match(/^ {0,3}#{1,6}[^ \t#]/);
-    if (hm) issues.push({ line: ln, type: 'error', msg: 'Нет пробела после #', fix: true });
+    if (hm) issues.push({ line: ln, type: 'error', msg: tr(lang, 'lint_hash'), fix: true });
     const bad = l.match(/\[([^\]]+)\]\(([^)\s]*)\)/g);
     if (bad) bad.forEach(b => {
       let url = b.slice(b.indexOf('(') + 1, -1);
       // угловая форма <…> валидна: скобки и пустой адрес не делают ссылку битой
       if (url.startsWith('<') && url.endsWith('>')) url = url.slice(1, -1);
-      if (url && !safeHref(url)) issues.push({ line: ln, type: 'error', msg: 'Небезопасная или битая ссылка: ' + url, fix: false });
+      if (url && !safeHref(url)) issues.push({ line: ln, type: 'error', msg: tr(lang, 'lint_link', url), fix: false });
     });
   });
-  if (unclosedFence) issues.push({ line: lines.length, type: 'error', msg: 'Незакрытый блок кода', fix: true });
+  if (unclosedFence) issues.push({ line: lines.length, type: 'error', msg: tr(lang, 'lint_fence'), fix: true });
   unclosedMath.forEach(o => {
-    if (Number.isInteger(o) && o >= 0) issues.push({ line: o + 1, type: 'error', msg: 'Незакрытый блок формулы ($$ или \\[)', fix: true });
+    if (Number.isInteger(o) && o >= 0) issues.push({ line: o + 1, type: 'error', msg: tr(lang, 'lint_math'), fix: true });
   });
   unpaired.forEach(u => issues.push({ line: u.line, type: 'warn', msg: u.msg, fix: false }));
   for (let i = 0; i < lines.length; i++) {
@@ -1388,7 +1390,7 @@ function lint(text, info){
       let j = i + 2;
       while (j < lines.length && lines[j].trim() && lines[j].indexOf('|') !== -1) {
         if (splitCells(lines[j]).length !== cols)
-          issues.push({ line: j + 1, type: 'warn', msg: 'В строке таблицы другое число колонок', fix: false });
+          issues.push({ line: j + 1, type: 'warn', msg: tr(lang, 'lint_table'), fix: false });
         j++;
       }
       i = j - 1;
@@ -4706,6 +4708,10 @@ const STYLE = [
 '.md-menubar button { padding:6px 10px; cursor:pointer; border:none; background:transparent; border-radius:6px; font-size:13px; line-height:1.2; white-space:nowrap; color:var(--md-muted); transition:background .12s ease,color .12s ease; }',
 '.md-menubar button:hover { background:var(--md-surface); color:var(--md-text); }',
 '.md-menubar-sep { width:1px; height:20px; background:var(--md-border); margin:0 6px; }',
+/* кнопка языка: прижата к правому краю меню и выделена цветом;
+   показывает не текущий язык, а тот, на который переключит */
+'.md-menubar button.md-lang-btn { margin-left:auto; background:var(--md-accent-soft); border:1px solid #bfdbfe; color:var(--md-accent-hover); font-weight:600; }',
+'.md-menubar button.md-lang-btn:hover { background:#dbeafe; }',
 /* вкладки */
 '.md-tabs-bar { display:flex; align-items:flex-end; gap:2px; padding:8px 10px 0; background:#fff; border-bottom:1px solid var(--md-border); overflow-x:auto; flex:0 0 auto; scrollbar-width:thin; }',
 '.md-tab { padding:7px 10px 7px 12px; background:transparent; border:none; border-radius:8px 8px 0 0; cursor:pointer; font-size:13px; max-width:220px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:flex; align-items:center; gap:6px; user-select:none; color:var(--md-muted); transition:background .12s ease,color .12s ease; }',
@@ -4754,9 +4760,11 @@ const STYLE = [
 '.md-preview-content .md-tok-com { color:#94a3b8; font-style:italic; }',
 '.md-preview-content .md-tok-num { color:#fcd34d; }',
 /* формулы: SVG-картинки, шрифт математический serif, цвет — от текста */
-'.md-preview-content md-math { display:inline-block; max-width:100%; }',
-'.md-preview-content md-math[data-display="1"] { display:block; text-align:center; margin:.9em 0; }',
-'.md-preview-content md-math > div { display:inline-block; max-width:100%; overflow-x:auto; }',
+'.md-preview-content .md-math-svg { max-width:100%; height:auto; }',
+/* выключная формула: _renderMath заменяет плейсхолдер на .md-math-block,
+   центрирование вешается именно на него (плейсхолдер MD-MATH не доживает до превью) */
+'.md-preview-content .md-math-block { text-align:center; margin:.9em 0; }',
+'.md-preview-content .md-math-block > .md-math-svg { display:inline-block; }',
 '.md-preview-content .md-math-svg text { font-family:Georgia,"Times New Roman",serif; fill:currentColor; stroke:none; }',
 '.md-preview-content .md-math-svg line, .md-preview-content .md-math-svg path { stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; }',
 /* диаграммы: canvas по векторной сцене; не влезла — горизонтальная прокрутка */
@@ -4862,6 +4870,135 @@ function editorScrollForLine(metrics, line){
   return Math.max(0, tops[i] + f * (bottoms[i] - tops[i]) - padTop);
 }
 
+/* ===== Словарь интерфейса: ru/en =====
+   Значения — строки либо функции-шаблоны для подстановок. Ключ, отсутствующий
+   в выбранном языке, откатывается к ru (словари зеркальны — откат на всякий случай). */
+const STR = {
+  ru: {
+    placeholder: 'Введите Markdown...',
+    new_doc: 'Новый документ', new_tab: 'Новая вкладка', close_tab: 'Закрыть вкладку',
+    confirm_close_last: 'Закрыть последнюю вкладку? Текст не сохранён на диске.',
+    confirm_close: name => 'Закрыть \u00ab' + name + '\u00bb? Текст на диске не сохранён.',
+    confirm_clear: 'Очистить текущую вкладку?',
+    line_n: n => 'строка ' + n,
+    fix_btn: '\u2728 Исправить',
+    autofix_done: n => 'Автоисправление: исправлено проблем \u2014 ' + n,
+    nothing_to_fix: 'Нечего исправлять',
+    warn_big_file: 'Файл больше 10 МБ — открытие может занять время',
+    default_file: 'файл.md',
+    opened: name => 'Файл открыт: ' + name,
+    read_err: name => 'Не удалось прочитать файл: ' + name,
+    loaded: url => 'Документ загружен: ' + url,
+    load_err: url => 'Не удалось загрузить ' + url,
+    fallback_name: 'документ',
+    nothing_to_save: 'Нечего сохранять \u2014 вкладка пуста',
+    saved: name => 'Файл сохранён: ' + name,
+    already_empty: 'Вкладка уже пуста', cleared: 'Вкладка очищена',
+    storage_full: '\u26a0 Хранилище заполнено! Скачайте файлы.',
+    open: '\uD83D\uDCC2 Открыть', open_t: 'Открыть файл',
+    save: '\uD83D\uDCBE Сохранить', save_t: 'Сохранить как…',
+    clear: '\uD83D\uDDD1 Очистить', clear_t: 'Очистить вкладку',
+    view: '\uD83D\uDC41 Просмотр', view_t: 'Режим просмотра',
+    dir: '\u21C4 Направление',
+    dir_t: 'Направление текста: слева направо или справа налево',
+    dir_t_ltr: 'Направление текста: слева направо (переключить)',
+    dir_t_rtl: 'Направление текста: справа налево (переключить)',
+    math: '\u2211 Формулы',
+    math_t: 'Формулы LaTeX: рисовать или показывать исходник',
+    math_t_on: 'Формулы LaTeX: рисуются (переключить на исходник)',
+    math_t_off: 'Формулы LaTeX: исходник (переключить на рисунок)',
+    diag: '\u29C9 Диаграммы',
+    diag_t: 'Диаграммы mermaid: рисовать или показывать исходник',
+    diag_t_on: 'Диаграммы mermaid: рисуются (переключить на исходник)',
+    diag_t_off: 'Диаграммы mermaid: исходник (переключить на рисунок)',
+    lang_to_en: 'Переключить интерфейс на английский',
+    lang_to_ru: 'Переключить интерфейс на русский',
+    h1_t: 'Заголовок 1', h2_t: 'Заголовок 2', bold_t: 'Жирный', italic_t: 'Курсив',
+    quote_t: 'Цитата', list_t: 'Список', code_t: 'Блок кода', link_t: 'Ссылка',
+    link_tpl: '[текст](https://)', table_t: 'Таблица',
+    table_tpl: '\n| Колонка 1 | Колонка 2 |\n|---|---|\n| Значение 1 | Значение 2 |\n',
+    splitter_t: 'Перетащите, чтобы изменить ширину панелей; двойной щелчок — сброс',
+    splitter_aria: 'Ширина редактора и превью',
+    fab_t: 'Вернуться к редактированию',
+    fabpv_show: 'Показать превью', fabpv_hide: 'Показать редактор',
+    lint_dollar_closer: 'Непарный $ — закрывающий не найден',
+    lint_dollar_space: 'Непарный $ — пробел перед закрывающим (или это цена)',
+    lint_dollar_digit: 'Непарный $ — сразу после закрывающего идёт цифра',
+    lint_trailing: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)',
+    lint_backticks: 'Нечётное число обратных кавычек',
+    lint_hash: 'Нет пробела после #',
+    lint_link: url => 'Небезопасная или битая ссылка: ' + url,
+    lint_fence: 'Незакрытый блок кода',
+    lint_math: 'Незакрытый блок формулы ($$ или \\[)',
+    lint_table: 'В строке таблицы другое число колонок',
+  },
+  en: {
+    placeholder: 'Enter Markdown...',
+    new_doc: 'New document', new_tab: 'New tab', close_tab: 'Close tab',
+    confirm_close_last: 'Close the last tab? Its text has not been saved to disk.',
+    confirm_close: name => 'Close \u00ab' + name + '\u00bb? The text has not been saved to disk.',
+    confirm_clear: 'Clear the current tab?',
+    line_n: n => 'line ' + n,
+    fix_btn: '\u2728 Fix',
+    autofix_done: n => 'Autofix: issues fixed \u2014 ' + n,
+    nothing_to_fix: 'Nothing to fix',
+    warn_big_file: 'The file is over 10 MB — opening may take a while',
+    default_file: 'file.md',
+    opened: name => 'File opened: ' + name,
+    read_err: name => 'Could not read the file: ' + name,
+    loaded: url => 'Document loaded: ' + url,
+    load_err: url => 'Could not load ' + url,
+    fallback_name: 'document',
+    nothing_to_save: 'Nothing to save \u2014 the tab is empty',
+    saved: name => 'File saved: ' + name,
+    already_empty: 'The tab is already empty', cleared: 'Tab cleared',
+    storage_full: '\u26a0 Storage is full! Download your files.',
+    open: '\uD83D\uDCC2 Open', open_t: 'Open a file',
+    save: '\uD83D\uDCBE Save', save_t: 'Save as…',
+    clear: '\uD83D\uDDD1 Clear', clear_t: 'Clear the tab',
+    view: '\uD83D\uDC41 View', view_t: 'View mode',
+    dir: '\u21C4 Direction',
+    dir_t: 'Text direction: left-to-right or right-to-left',
+    dir_t_ltr: 'Text direction: left-to-right (switch)',
+    dir_t_rtl: 'Text direction: right-to-left (switch)',
+    math: '\u2211 Math',
+    math_t: 'LaTeX formulas: render or show the source',
+    math_t_on: 'LaTeX formulas: rendered (switch to the source)',
+    math_t_off: 'LaTeX formulas: source (switch to rendered)',
+    diag: '\u29C9 Diagrams',
+    diag_t: 'Mermaid diagrams: render or show the source',
+    diag_t_on: 'Mermaid diagrams: rendered (switch to the source)',
+    diag_t_off: 'Mermaid diagrams: source (switch to rendered)',
+    lang_to_en: 'Switch the interface to English',
+    lang_to_ru: 'Switch the interface to Russian',
+    h1_t: 'Heading 1', h2_t: 'Heading 2', bold_t: 'Bold', italic_t: 'Italic',
+    quote_t: 'Quote', list_t: 'List', code_t: 'Code block', link_t: 'Link',
+    link_tpl: '[text](https://)', table_t: 'Table',
+    table_tpl: '\n| Column 1 | Column 2 |\n|---|---|\n| Value 1 | Value 2 |\n',
+    splitter_t: 'Drag to resize the panes; double-click to reset',
+    splitter_aria: 'Editor and preview width',
+    fab_t: 'Back to editing',
+    fabpv_show: 'Show preview', fabpv_hide: 'Show editor',
+    lint_dollar_closer: 'Unpaired $ — the closing one is missing',
+    lint_dollar_space: 'Unpaired $ — a space before the closer (or it is a price)',
+    lint_dollar_digit: 'Unpaired $ — a digit right after the closer',
+    lint_trailing: 'Trailing spaces (exactly two spaces at the end of a line are a hard break)',
+    lint_backticks: 'Odd number of backticks',
+    lint_hash: 'No space after #',
+    lint_link: url => 'Unsafe or broken link: ' + url,
+    lint_fence: 'Unclosed code fence',
+    lint_math: 'Unclosed math block ($$ or \\[)',
+    lint_table: 'A table row with a different number of columns',
+  },
+};
+function tr(lang, key, ...args){
+  const d = STR[lang] || STR.ru;
+  // отсутствующий ключ не должен превращаться в «undefined» в интерфейсе:
+  // откат к ru, затем к самому ключу (словари зеркальны — это защита от бага)
+  const v = (key in d) ? d[key] : (key in STR.ru ? STR.ru[key] : key);
+  return typeof v === 'function' ? v(...args) : v;
+}
+
 /* ===== Компонент ===== */
 class MdEditor {
   constructor(root, opts){
@@ -4874,6 +5011,9 @@ class MdEditor {
     this.statusTimer = null;
     this.mathRender = opts.mathRender !== false; // формулы: рисунок или исходник
     this.diagramRender = opts.diagramRender !== false; // диаграммы: рисунок или исходник
+    // язык интерфейса: 'ru' или 'en'; явная опция/атрибут сильнее сохранённого выбора
+    this.lang = opts.lang === 'en' || opts.lang === 'ru' ? opts.lang : 'ru';
+    this._langExplicit = typeof opts.lang === 'string';
     // скролл-синк: метка программной прокрутки (гард от петли) и кэш якорей
     this._lockedScroll = null;
     this._lockedTop = 0;
@@ -4900,8 +5040,7 @@ class MdEditor {
     this.viewMode = false;
 
     this._restore();
-    this._applyMathBtn();
-    this.renderTabs();
+    this._applyLang(); // подписи на языке из хранилища (если он там был)
     this.syncEditor();
     // пропорция панелей применяется после первой разметки (до неё ширины нулевые)
     (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : setTimeout)(() => this._splitApply());
@@ -4918,18 +5057,25 @@ class MdEditor {
     const app = mk('md-app-root');
     const menubar = mk('md-menubar');
     const mkBtn = (label, title) => { const b = document.createElement('button'); b.type = 'button'; b.innerHTML = label; b.title = title; return b; };
-    this.btnOpen = mkBtn('\uD83D\uDCC2 Открыть', 'Открыть файл');
-    this.btnSave = mkBtn('\uD83D\uDCBE Сохранить', 'Сохранить как…');
-    this.btnClear = mkBtn('\uD83D\uDDD1 Очистить', 'Очистить вкладку');
-    this.btnView = mkBtn('\uD83D\uDC41 Просмотр', 'Режим просмотра');
-    this.btnDir = mkBtn('\u21C4 Направление', 'Направление текста: слева направо или справа налево');
-    this.btnMath = mkBtn('\u2211 Формулы', 'Формулы LaTeX: рисовать или показывать исходник');
-    this.btnDiag = mkBtn('\u29C9 Диаграммы', 'Диаграммы mermaid: рисовать или показывать исходник');
+    this.btnOpen = mkBtn(this.T('open'), this.T('open_t'));
+    this.btnSave = mkBtn(this.T('save'), this.T('save_t'));
+    this.btnClear = mkBtn(this.T('clear'), this.T('clear_t'));
+    this.btnView = mkBtn(this.T('view'), this.T('view_t'));
+    this.btnDir = mkBtn(this.T('dir'), this.T('dir_t'));
+    this.btnMath = mkBtn(this.T('math'), this.T('math_t'));
+    this.btnDiag = mkBtn(this.T('diag'), this.T('diag_t'));
+    // переключатель языка интерфейса: показывает не текущий язык, а тот, на
+    // который переключит; прижата к правому краю меню и выделена цветом
+    this.btnLang = document.createElement('button');
+    this.btnLang.type = 'button';
+    this.btnLang.className = 'md-lang-btn';
+    this.btnLang.textContent = this.lang === 'ru' ? 'En' : 'Ru';
+    this.btnLang.title = this.T(this.lang === 'ru' ? 'lang_to_en' : 'lang_to_ru');
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
     this.fileInput.accept = '.md,.markdown,.txt,text/markdown,text/plain';
     this.fileInput.hidden = true;
-    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.btnMath, this.btnDiag, this.fileInput);
+    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.btnMath, this.btnDiag, this.btnLang, this.fileInput);
 
     // id для aria-атрибутов (уникальны даже при нескольких редакторах на странице)
     this._uid = 'md' + uid();
@@ -4940,20 +5086,8 @@ class MdEditor {
     this.editRow = mk('md-edit-row');
 
     const toolbar = mk('md-toolbar');
-    const tools = [
-      ['H1', 'Заголовок 1', '# ', ''], ['H2', 'Заголовок 2', '## ', ''],
-      ['B', 'Жирный', '**', '**'], ['I', 'Курсив', '_', '_'],
-      ['&quot;', 'Цитата', '> ', ''], ['\u2261', 'Список', '- ', ''],
-      ['&lt;/&gt;', 'Блок кода', '```\n', '\n```'],
-      ['\uD83D\uDD17', 'Ссылка', '[текст](https://)', ''], ['\u25A6', 'Таблица', null],
-    ];
     this.toolbar = toolbar;
-    tools.forEach(([label, title, pre, suf]) => {
-      const b = document.createElement('button');
-      b.type = 'button'; b.innerHTML = label; b.title = title;
-      b.addEventListener('click', () => (pre == null ? this._insertTable() : this._insertText(pre, suf)));
-      toolbar.appendChild(b);
-    });
+    this._buildToolbar();
 
     this.editorContainer = mk('md-editor-container');
     // обёртка: зеркало и textarea строго в одной области, линтер — вне её
@@ -4963,7 +5097,7 @@ class MdEditor {
     this.mirror.setAttribute('aria-hidden', 'true');
     this.editor = document.createElement('textarea');
     this.editor.className = 'md-editor';
-    this.editor.placeholder = 'Введите Markdown...';
+    this.editor.placeholder = this.T('placeholder');
     this.editor.spellcheck = false;
     this.linterPanel = mk('md-linter-panel');
     this.statusPill = mk('md-status-pill');
@@ -4981,26 +5115,48 @@ class MdEditor {
     this.splitter = mk('md-splitter');
     this.splitter.setAttribute('role', 'separator');
     this.splitter.setAttribute('aria-orientation', 'vertical');
-    this.splitter.setAttribute('aria-label', 'Ширина редактора и превью');
+    this.splitter.setAttribute('aria-label', this.T('splitter_aria'));
     this.splitter.tabIndex = 0;
-    this.splitter.title = 'Перетащите, чтобы изменить ширину панелей; двойной щелчок — сброс';
+    this.splitter.title = this.T('splitter_t');
 
     this.editRow.append(toolbar, this.editorContainer, this.splitter, this.previewContainer);
 
     this.fab = mk('md-fab-edit', 'button');
     this.fab.type = 'button';
     this.fab.innerHTML = '\u270F\uFE0F';
-    this.fab.title = 'Вернуться к редактированию';
+    this.fab.title = this.T('fab_t');
 
     // плавающая кнопка для узких экранов: редактор <-> превью
     this.fabPreview = mk('md-fab-mobile', 'button');
     this.fabPreview.type = 'button';
     this.fabPreview.innerHTML = '\u21C4';
-    this.fabPreview.title = 'Показать превью';
+    this.fabPreview.title = this.T('fabpv_show');
 
     this.shadow.append(st, app, this.fab, this.fabPreview);
     container.append(this.editRow);
     app.append(menubar, this.tabsBar, container);
+  }
+  /* тулбар: пересобирается при смене языка (подсказки и шаблон ссылки) */
+  _buildToolbar(){
+    // [метка, ключ подсказки, префикс-вставка, суффикс]; null-префикс — «Таблица»,
+    // LINK_TPL — шаблон ссылки берётся из словаря в момент щелчка
+    const tools = [
+      ['H1', 'h1_t', '# ', ''], ['H2', 'h2_t', '## ', ''],
+      ['B', 'bold_t', '**', '**'], ['I', 'italic_t', '_', '_'],
+      ['&quot;', 'quote_t', '> ', ''], ['\u2261', 'list_t', '- ', ''],
+      ['&lt;/&gt;', 'code_t', '```\n', '\n```'],
+      ['\uD83D\uDD17', 'link_t', 'LINK_TPL', ''], ['\u25A6', 'table_t', null],
+    ];
+    this.toolbar.replaceChildren();
+    tools.forEach(([label, titleKey, pre, suf]) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.innerHTML = label; b.title = this.T(titleKey);
+      b.addEventListener('click', () => {
+        if (pre == null) this._insertTable();
+        else this._insertText(pre === 'LINK_TPL' ? this.T('link_tpl') : pre, suf);
+      });
+      this.toolbar.appendChild(b);
+    });
   }
 
   /* --- события --- */
@@ -5012,10 +5168,11 @@ class MdEditor {
     this.btnDir.addEventListener('click', () => this.toggleDir());
     this.btnMath.addEventListener('click', () => this.toggleMath());
     this.btnDiag.addEventListener('click', () => this.toggleDiagrams());
+    this.btnLang.addEventListener('click', () => this.toggleLang());
     this.fab.addEventListener('click', () => this.toggleView());
     this.fabPreview.addEventListener('click', () => {
       const showPreview = this.root.classList.toggle('md-preview-mobile');
-      this.fabPreview.title = showPreview ? 'Показать редактор' : 'Показать превью';
+      this.fabPreview.title = showPreview ? this.T('fabpv_hide') : this.T('fabpv_show');
     });
     this.fileInput.addEventListener('change', () => {
       const f = this.fileInput.files[0];
@@ -5052,7 +5209,7 @@ class MdEditor {
     const m = t.text.match(/^\s*#\s+(.+?)\s*#*\s*$/m);
     if (m) return m[1].slice(0, 40);
     const first = t.text.split('\n').find(l => l.trim());
-    return first ? first.trim().slice(0, 40) : 'Новый документ';
+    return first ? first.trim().slice(0, 40) : this.T('new_doc');
   }
   renderTabs(){
     const bar = this.tabsBar;
@@ -5071,7 +5228,7 @@ class MdEditor {
       const cl = document.createElement('button');
       cl.className = 'md-tab-close';
       cl.textContent = '\u00d7';
-      cl.title = 'Закрыть вкладку';
+      cl.title = this.T('close_tab');
       cl.addEventListener('click', e => { e.stopPropagation(); this._closeTab(t.id); });
       el.appendChild(cl);
       const activate = () => this._switchTab(t.id);
@@ -5085,7 +5242,7 @@ class MdEditor {
     add.type = 'button';
     add.className = 'md-tab md-tab-add';
     add.textContent = '\uFF0B';
-    add.title = 'Новая вкладка';
+    add.title = this.T('new_tab');
     add.addEventListener('click', () => this._newTab());
     bar.appendChild(add);
   }
@@ -5100,10 +5257,10 @@ class MdEditor {
     if (idx === -1) return;
     const t = this.tabs[idx];
     if (this.tabs.length === 1) {
-      if (t.text.trim() && !confirm('Закрыть последнюю вкладку? Текст не сохранён на диске.')) return;
+      if (t.text.trim() && !confirm(this.T('confirm_close_last'))) return;
       t.text = '';
     } else {
-      if (t.text.trim() && !confirm('Закрыть \u00ab' + this._tabTitle(t) + '\u00bb? Текст на диске не сохранён.')) return;
+      if (t.text.trim() && !confirm(this.T('confirm_close', this._tabTitle(t)))) return;
       this.tabs.splice(idx, 1);
       if (this.activeId === id) this.activeId = this.tabs[Math.min(idx, this.tabs.length - 1)].id;
     }
@@ -5123,7 +5280,7 @@ class MdEditor {
     if (!t) return;
     t.text = this.editor.value;
     this._renderPreview(t.text); // parseMarkdown обновляет lastFenceInfo для lint
-    this._renderLinter(lint(t.text, lastFenceInfo));
+    this._renderLinter(lint(t.text, lastFenceInfo, this.lang));
     this.renderTabs();
     this.syncMirror();
     this._syncAfterRender();
@@ -5181,7 +5338,7 @@ class MdEditor {
       row.dataset.line = String(it.line);
       const ln = document.createElement('span');
       ln.className = 'md-lint-line';
-      ln.textContent = 'строка ' + it.line;
+      ln.textContent = this.T('line_n', it.line);
       const msg = document.createElement('span');
       msg.className = 'md-lint-msg';
       msg.textContent = (it.type === 'error' ? '\u26a0 ' : '\u2139 ') + it.msg;
@@ -5193,7 +5350,7 @@ class MdEditor {
       bar.className = 'md-lint-fixbar';
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.textContent = '\u2728 Исправить';
+      btn.textContent = this.T('fix_btn');
       btn.addEventListener('click', () => this._applyFixes());
       bar.appendChild(btn);
       p.appendChild(bar);
@@ -5250,8 +5407,8 @@ class MdEditor {
       this._activeTab().text = lines.join('\n');
       this.editor.value = this._activeTab().text;
       this.updatePreview();
-      this._status('Автоисправление: исправлено проблем \u2014 ' + fixes, 'ok');
-    } else this._status('Нечего исправлять', 'info');
+      this._status(this.T('autofix_done', fixes), 'ok');
+    } else this._status(this.T('nothing_to_fix'), 'info');
   }
 
   /* --- синхронная прокрутка редактор <-> превью ---
@@ -5460,16 +5617,16 @@ class MdEditor {
     this._persist();
   }
   _insertTable(){
-    this._insertText('\n| Колонка 1 | Колонка 2 |\n|---|---|\n| Значение 1 | Значение 2 |\n', '');
+    this._insertText(this.T('table_tpl'), '');
   }
 
   /* --- файлы --- */
   _readFile(f){
     // Без ограничения размера: очень большой файл заморозит вкладку — предупреждаем
-    if (f.size > 10 * 1024 * 1024) this._status('Файл больше 10 МБ — открытие может занять время', 'info');
+    if (f.size > 10 * 1024 * 1024) this._status(this.T('warn_big_file'), 'info');
     const rd = new FileReader();
     rd.onload = () => {
-      const name = f.name || 'файл.md';
+      const name = f.name || this.T('default_file');
       this._activeTab().text = String(rd.result);
       this._activeTab().fileName = name;
       this._activeTab().dir = detectDirection(this._activeTab().text);
@@ -5478,10 +5635,10 @@ class MdEditor {
       this.updatePreview();
       this._persist();
       this.renderTabs();
-      this._status('Файл открыт: ' + name, 'ok');
+      this._status(this.T('opened', name), 'ok');
       this._emit('file-load', { name, text: this._activeTab().text });
     };
-    rd.onerror = () => this._status('Не удалось прочитать файл: ' + (f.name || ''), 'err');
+    rd.onerror = () => this._status(this.T('read_err', f.name || ''), 'err');
     rd.readAsText(f);
   }
   async _loadFile(url){
@@ -5496,21 +5653,21 @@ class MdEditor {
       this._applyDir();
       this.updatePreview();
       this._persist();
-      this._status('Документ загружен: ' + url, 'ok');
+      this._status(this.T('loaded', url), 'ok');
       this._emit('file-load', { name: t.fileName, text });
     } catch (e) {
-      this._status('Не удалось загрузить ' + url, 'err');
+      this._status(this.T('load_err', url), 'err');
     }
   }
   _suggestedName(t){
     if (t.fileName) return t.fileName;
     let n = this._tabTitle(t).replace(/[\\/:*?"<>|]/g, '').trim();
-    if (!n) n = 'документ';
+    if (!n) n = this.T('fallback_name');
     return n + '.md';
   }
   async saveFileAs(){
     const t = this._activeTab();
-    if (!t.text.trim()) { this._status('Нечего сохранять \u2014 вкладка пуста', 'err'); return; }
+    if (!t.text.trim()) { this._status(this.T('nothing_to_save'), 'err'); return; }
     const defName = this._suggestedName(t);
     this._emit('save', { name: defName, text: t.text });
     if (window.showSaveFilePicker) {
@@ -5524,7 +5681,7 @@ class MdEditor {
         await w.close();
         t.fileName = handle.name;
         this._persist(); this.renderTabs();
-        this._status('Файл сохранён: ' + handle.name, 'ok');
+        this._status(this.T('saved', handle.name), 'ok');
         return;
       } catch (e) {
         if (e && e.name === 'AbortError') return;
@@ -5542,18 +5699,18 @@ class MdEditor {
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     t.fileName = name;
     this._persist(); this.renderTabs();
-    this._status('Файл сохранён: ' + name, 'ok');
+    this._status(this.T('saved', name), 'ok');
   }
   clearTab(){
     const t = this._activeTab();
     if (!t) return;
-    if (!t.text.trim()) { this._status('Вкладка уже пуста', 'info'); return; }
-    if (!confirm('Очистить текущую вкладку?')) return;
+    if (!t.text.trim()) { this._status(this.T('already_empty'), 'info'); return; }
+    if (!confirm(this.T('confirm_clear'))) return;
     t.text = '';
     this.editor.value = '';
     this.updatePreview();
     this._persist();
-    this._status('Вкладка очищена', 'ok');
+    this._status(this.T('cleared'), 'ok');
   }
 
   /* --- режим просмотра --- */
@@ -5576,8 +5733,8 @@ class MdEditor {
     this.editorContainer.classList.toggle('md-bidi-editor', dir === 'rtl');
     this.btnDir.setAttribute('aria-pressed', dir === 'rtl' ? 'true' : 'false');
     this.btnDir.title = dir === 'rtl'
-      ? 'Направление текста: справа налево (переключить)'
-      : 'Направление текста: слева направо (переключить)';
+      ? this.T('dir_t_rtl')
+      : this.T('dir_t_ltr');
     this.syncMirror();
   }
   syncMirror(){
@@ -5601,29 +5758,60 @@ class MdEditor {
   /* --- формулы: рисунок или исходник --- */
   toggleMath(){
     this.mathRender = !this.mathRender;
-    this.btnMath.setAttribute('aria-pressed', this.mathRender ? 'true' : 'false');
-    this.btnMath.title = this.mathRender
-      ? 'Формулы LaTeX: рисуются (переключить на исходник)'
-      : 'Формулы LaTeX: исходник (переключить на рисунок)';
+    this._applyMathBtn();
     this._persist();
     this.updatePreview();
     return this;
   }
   _applyMathBtn(){
     this.btnMath.setAttribute('aria-pressed', this.mathRender ? 'true' : 'false');
-    this.btnMath.title = this.mathRender
-      ? 'Формулы LaTeX: рисуются (переключить на исходник)'
-      : 'Формулы LaTeX: исходник (переключить на рисунок)';
+    this.btnMath.title = this.mathRender ? this.T('math_t_on') : this.T('math_t_off');
     this.btnDiag.setAttribute('aria-pressed', this.diagramRender ? 'true' : 'false');
-    this.btnDiag.title = this.diagramRender
-      ? 'Диаграммы mermaid: рисуются (переключить на исходник)'
-      : 'Диаграммы mermaid: исходник (переключить на рисунок)';
+    this.btnDiag.title = this.diagramRender ? this.T('diag_t_on') : this.T('diag_t_off');
   }
   toggleDiagrams(){
     this.diagramRender = !this.diagramRender;
+    this._applyMathBtn();
     this._persist();
     this.updatePreview();
     return this;
+  }
+
+  /* --- язык интерфейса (ru/en) --- */
+  T(key, ...args){ return tr(this.lang, key, ...args); }
+  toggleLang(){
+    this.lang = this.lang === 'ru' ? 'en' : 'ru';
+    this._langExplicit = true;
+    this._applyLang();
+    this._persist();
+    this._emit('lang', this.lang);
+    return this;
+  }
+  _applyLang(){
+    const L = k => this.T(k);
+    this.btnOpen.innerHTML = L('open'); this.btnOpen.title = L('open_t');
+    this.btnSave.innerHTML = L('save'); this.btnSave.title = L('save_t');
+    this.btnClear.innerHTML = L('clear'); this.btnClear.title = L('clear_t');
+    this.btnView.innerHTML = L('view'); this.btnView.title = L('view_t');
+    this.btnDir.innerHTML = L('dir'); // подсказку ставит _applyDir
+    this.btnMath.innerHTML = L('math');
+    this.btnDiag.innerHTML = L('diag');
+    this.btnLang.textContent = this.lang === 'ru' ? 'En' : 'Ru';
+    this.btnLang.title = L(this.lang === 'ru' ? 'lang_to_en' : 'lang_to_ru');
+    this._buildToolbar();
+    this.editor.placeholder = L('placeholder');
+    this.splitter.title = L('splitter_t');
+    this.splitter.setAttribute('aria-label', L('splitter_aria'));
+    this.fab.title = L('fab_t');
+    this.fabPreview.title = this.root.classList.contains('md-preview-mobile') ? L('fabpv_hide') : L('fabpv_show');
+    this._applyDir();     // подсказка кнопки направления
+    this._applyMathBtn(); // подсказки формул/диаграмм
+    this.renderTabs();    // «Новый документ», подсказки вкладок
+    // линтер перерисовывается сообщениями на текущем языке; lastFenceInfo всегда
+    // соответствует последнему рендеру активной вкладки
+    const t = this._activeTab();
+    if (t && this.linterPanel.style.display === 'block')
+      this._renderLinter(lint(t.text, lastFenceInfo, this.lang));
   }
 
   /* --- персист --- */
@@ -5633,11 +5821,11 @@ class MdEditor {
       localStorage.setItem(this.storageKey, JSON.stringify({
         tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName, dir:t.dir === 'rtl' ? 'rtl' : 'ltr' })),
         activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender, diagramRender: this.diagramRender,
-        split: this._splitRatio
+        split: this._splitRatio, lang: this.lang
       }));
     } catch(e) {
       if (e.name === 'QuotaExceededError' || e.code === 22) {
-        this._status('\u26a0 Хранилище заполнено! Скачайте файлы.', 'err');
+        this._status(this.T('storage_full'), 'err');
         return;
       }
       console.warn('persist error:', e);
@@ -5669,6 +5857,8 @@ class MdEditor {
           if (typeof d.diagramRender === 'boolean') this.diagramRender = d.diagramRender;
           // пропорция панелей: всерьёз принимаем только разумные значения
           this._splitRatio = (typeof d.split === 'number' && d.split > 0.05 && d.split < 0.95) ? d.split : null;
+          // язык интерфейса: явная опция/атрибут сильнее сохранённого выбора
+          if (!this._langExplicit && (d.lang === 'en' || d.lang === 'ru')) this.lang = d.lang;
         }
       }
     } catch (e) { /* битые данные — остаёмся с дефолтом */ }
@@ -5709,6 +5899,7 @@ function readOpts(el){
     value: el.getAttribute('data-md-text') || el.getAttribute('value') || '',
     file: el.getAttribute('data-md-file') || null,
     dir: el.getAttribute('data-md-dir') || undefined,
+    lang: el.getAttribute('data-md-lang') || undefined,
     storage: el.getAttribute('data-md-storage') === 'off' ? false : true,
     storageKey: el.getAttribute('data-md-key') || undefined,
   };

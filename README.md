@@ -70,6 +70,7 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 | `data-md-file` | URL of a document to load |
 | `data-md-storage="off"` | Disable `localStorage` persistence |
 | `data-md-key` | Custom storage key |
+| `data-md-lang` | Interface language: `"en"` or `"ru"` (the default) |
 | `value` | Initial text when `data-md-text` is absent |
 
 ## API
@@ -83,6 +84,7 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 | `storage` | `boolean` | `true` | Persist tabs/state to `localStorage` |
 | `storageKey` | `string` | `'md-editor-tabs-v3'` | `localStorage` key; **set a unique one** when placing several editors on one page |
 | `dir` | `string` | auto | Document direction: `'ltr'` or `'rtl'`; by default detected from the text's first letter |
+| `lang` | `string` | `'ru'` | Interface language: `'ru'` or `'en'`; an explicit option overrides the stored choice |
 
 ### Instance methods
 
@@ -93,6 +95,11 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 | `on(event, fn)` / `off(event, fn)` | Subscribe / unsubscribe |
 | `toggleView()` | Toggle the read-only preview mode |
 | `toggleDir()` | Toggle the text direction of the active document (left-to-right ↔ right-to-left) |
+| `toggleLang()` | Toggle the interface language (Ru ↔ En) |
+| `toggleMath()` | Toggle LaTeX formulas: rendered ↔ source |
+| `toggleDiagrams()` | Toggle mermaid diagrams: rendered ↔ source |
+| `saveFileAs()` | Save the active tab to a file (picker dialog or download) |
+| `clearTab()` | Clear the active tab (with a confirmation) |
 | `destroy()` | Remove the editor and its DOM, clean up listeners |
 
 ### Events
@@ -103,6 +110,7 @@ el.addEventListener('md-ready', (e) => { const ed = e.detail.editor; });
 | `save` | `{ name, text }` | User pressed "Save" (override to upload to a server, for example) |
 | `file-load` | `{ name, text }` | A file was loaded ("Open" button or `options.file`) |
 | `view` | `boolean` | Entered/left the view mode |
+| `lang` | `string` | Interface language changed (`'ru'`/`'en'`) |
 
 Example:
 
@@ -121,6 +129,11 @@ ed.destroy();
 ## UI features
 
 - **Menu:** Open (`.md/.markdown/.txt`), Save as… (download), Clear tab, View mode.
+- **Interface language:** a color-highlighted button on the right of the menu shows the
+  language it switches to ("En" in the Russian UI, "Ru" in the English one) and changes
+  every label, tooltip, confirmation, status and linter message; the choice is remembered.
+  The default is Russian; set it with the `lang` option or the `data-md-lang` attribute.
+  The distribution page also switches its header counter and brand caption.
 - **Tabs:** several documents at once; state survives page reloads (`localStorage`).
   Every tab has a close button — closing the last one clears it after a confirmation.
 - **Pane splitter:** the thin line between the source and the preview is draggable
@@ -173,7 +186,8 @@ ed.destroy();
   content itself is never altered. The choice is saved with the document and can be set when
   embedding via the `dir` option or the `data-md-dir` attribute. Latin and Cyrillic text are
   unaffected.
-- **No hotkeys** — everything is reachable through buttons.
+- **No global hotkeys** — everything is reachable through buttons. Tabs and the splitter are
+  keyboard-accessible: Tab, Enter/Space on a tab, ←/→ on a focused splitter.
 
 ## Security
 

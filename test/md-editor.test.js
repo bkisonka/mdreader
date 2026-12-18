@@ -816,7 +816,6 @@ async function main() {
     check('спека 0.31.2: ' + passed + '/' + tested +
       ' примеров прошло (провалено: ' + failed.join(',') + ')', failed.length === 0);
     check('спека 0.31.2: парсинг 652 примеров быстрее 5 с', Date.now() - t0 < 5000);
-    check('спека 0.31.2: парсинг 652 примеров быстрее 5 с', Date.now() - t0 < 5000);
   }
 
   /* ===== 26. Скролл-синк: привязка блоков к строкам и маппинг позиций ===== */
@@ -1219,6 +1218,72 @@ async function main() {
     w3.confirm = () => true;
     cl.click();
     check('вкладки: закрытие единственной вкладки очищает текст', edC.getValue() === '');
+  }
+
+  /* ===== 31. Язык интерфейса Ru/En ===== */
+  {
+    // явная опция: интерфейс на английском
+    const w = makeDom();
+    const { el, ed } = mountFresh(w, { lang: 'en' });
+    const sh = el.shadowRoot;
+    const menuBtns = sh.querySelectorAll('.md-menubar button');
+    check('lang: опция en — placeholder', sh.querySelector('.md-editor').placeholder === 'Enter Markdown...');
+    check('lang: опция en — меню и кнопка языка', menuBtns[0].textContent === '\uD83D\uDCC2 Open' &&
+      menuBtns[menuBtns.length - 1].textContent === 'Ru'); // на кнопке — целевой язык
+    ed.setValue('');
+    check('lang: опция en — заголовок пустой вкладки', sh.querySelector('.md-tab.active span').textContent === 'New document');
+    // линтер на английском
+    ed.setValue('#Без пробела');
+    check('lang: линтер en', sh.querySelector('.md-lint-msg').textContent.includes('No space after #'));
+    // переключение обратно на русский кнопкой
+    ed.toggleLang();
+    check('lang: toggle -> ru — placeholder', sh.querySelector('.md-editor').placeholder === 'Введите Markdown...');
+    check('lang: toggle -> ru — кнопка показывает En', menuBtns[menuBtns.length - 1].textContent === 'En');
+    check('lang: toggle -> ru — линтер', sh.querySelector('.md-lint-msg').textContent.includes('Нет пробела после #'));
+
+    // дефолт без опции — русский
+    const w0 = makeDom();
+    const { ed: ed0 } = mountFresh(w0);
+    check('lang: без опции — ru', ed0.lang === 'ru');
+
+    // персист: выбор языка переживает пересоздание редактора
+    const w2 = makeDom();
+    const c1 = w2.document.createElement('div');
+    w2.document.body.appendChild(c1);
+    const edA = w2.MdEditor.mount(c1, { storageKey: 'lang-key' });
+    let langEvent = null;
+    edA.on('lang', l => { langEvent = l; });
+    edA.toggleLang();
+    check('lang: событие lang с новым значением', langEvent === 'en');
+    const c2 = w2.document.createElement('div');
+    w2.document.body.appendChild(c2);
+    const edB = w2.MdEditor.mount(c2, { storageKey: 'lang-key' });
+    check('lang: выбор восстановлен из хранилища', edB.lang === 'en' &&
+      c2.shadowRoot.querySelector('.md-editor').placeholder === 'Enter Markdown...');
+
+    // атрибут data-md-lang на div-контейнере (автоинициализация)
+    const w3 = makeDom('<!DOCTYPE html><html><body>' +
+      '<div data-md-script="md-editor.js" data-md-lang="en" style="height:100px"></div>' +
+      '</body></html>');
+    await domReady(w3);
+    const el3 = w3.document.querySelector('[data-md-script]');
+    check('lang: атрибут data-md-lang="en"', !!el3.__mdEditor && el3.__mdEditor.lang === 'en' &&
+      el3.shadowRoot.querySelector('.md-editor').placeholder === 'Enter Markdown...');
+  }
+
+  /* ===== 32. Выключная формула: обёртка для центрирования ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    // стаб-метрики, как в секции 28: в jsdom нет текстового измерителя
+    w.MdEditor._setMathMeasurer((s, it, size) => ({ w: 10 * Math.max(1, s.length) * (size / 16), asc: size * 0.7, desc: size * 0.25 }));
+    ed.setValue('Абзац с $a+b$ инлайном.\n\n$$\na = 1\n$$');
+    const pv = el.shadowRoot.querySelector('.md-preview-content');
+    const blk = pv.querySelector('.md-math-block');
+    check('формулы: выключная обёрнута в .md-math-block с svg', !!blk && !!blk.querySelector('svg.md-math-svg'));
+    const svgs = pv.querySelectorAll('svg.md-math-svg');
+    check('формулы: инлайн — вне .md-math-block', svgs.length === 2 &&
+      Array.from(svgs).filter(s => !s.closest('.md-math-block')).length === 1);
   }
 
   /* ===== Итог ===== */
