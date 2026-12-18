@@ -92,6 +92,29 @@ function isAsciiWs(ch){ return ch === ' ' || ch === '\t' || ch === '\n' || ch ==
 // Пустая строка по спеке — только пробелы и табуляция
 function isBlankLine(l){ return /^[ \t]*$/.test(l); }
 
+/* --- привязка блоков к строкам исходника (скролл-синк) ---
+   Включается опцией srcLines в parseMarkdown: блоки получают data-md-line
+   с номером исходной строки (0-based). Номер берётся из ctx.origin — того же
+   параллельного массива, что ведёт маску заборов линтера, поэтому вложенные
+   блоки (цитаты, пункты списков) знают свои строки без второго разбора.
+   Без опции вывод парсера не меняется ни на байт (важно для спеки). */
+let emitSrcLines = false;
+function srcLineAttr(opts, k){
+  if (!emitSrcLines || !opts || !opts.srcLines || !opts.ctx) return '';
+  const n = opts.ctx.origin[k];
+  return Number.isInteger(n) && n >= 0 ? ' data-md-line="' + n + '"' : '';
+}
+// атрибут пункта списка: origin[0] — исходная строка первой строки содержимого
+function liLineAttr(origin){
+  if (!emitSrcLines || !origin) return '';
+  const n = origin[0];
+  return Number.isInteger(n) && n >= 0 ? ' data-md-line="' + n + '"' : '';
+}
+// атрибут вставляется в первый тег фрагмента блока (pre/h1/p/hr/…)
+function withLine(html, attr){
+  return attr ? html.replace(/^<([a-z][a-z0-9]*)(?=[ >])/, '<$1' + attr) : html;
+}
+
 /* --- HTML-entities: числовые — полная таблица, именованные — распространённый набор --- */
 const NAMED_ENTITIES = {
   'quot':'"','QUOT':'"','amp':'&','AMP':'&','lt':'<','LT':'<','gt':'>','GT':'>','apos':'\'',
@@ -726,7 +749,7 @@ function paraOpenAfter(l){
     return true;
   }
 }
-function parseList(lines, start, refs, depth, collect, ctx){
+function parseList(lines, start, refs, depth, collect, ctx, srcLines){
   const firstEx = expandTabs(lines[start]);
   const first = firstEx.match(/^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/);
   const baseIndent = first[1].length;
@@ -832,10 +855,11 @@ function parseList(lines, start, refs, depth, collect, ctx){
   const inner = items.map(it => {
     while (it.content.length && !it.content[it.content.length - 1].trim()) { it.content.pop(); it.origin.pop(); }
     const itemCtx = ctx ? { origin: it.origin, fenced: ctx.fenced, unclosedArr: ctx.unclosedArr } : null;
-    const body = collect ? '' : parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1, collect, ctx: itemCtx });
+    const body = collect ? '' : parseBlocks(it.content, { refs, tight: !loose, depth: depth + 1, collect, ctx: itemCtx, srcLines });
     // содержимое-блок (а не tight-абзац) печатается с новой строки после <li>
     const blockFirst = /^<(?:ul|ol|blockquote|pre|hr|table|h[1-6]|p)[\s>]/.test(body);
-    const openLi = (loose || blockFirst) && body ? '<li>\n' : '<li>';
+    const liAttr = liLineAttr(it.origin);
+    const openLi = (loose || blockFirst) && body ? '<li' + liAttr + '>\n' : '<li' + liAttr + '>';
     return openLi + body + '</li>';
   }).join('\n');
   const tag = ordered ? 'ol' : 'ul';
@@ -887,7 +911,7 @@ function parseBlocks(lines, opts){
       const info = unescapeString(f.info.replace(/[ \t]+$/, ''));
       const lang = info.split(/[ \t]/)[0];
       const cls = info ? ' class="language-' + encAttr(lang) + '"' : '';
-      frags.push('<pre><code' + cls + '>' + escText(content.join('\n') + (content.length ? '\n' : '')) + '</code></pre>\n');
+      frags.push(withLine('<pre><code' + cls + '>' + escText(content.join('\n') + (content.length ? '\n' : '')) + '</code></pre>\n', srcLineAttr(opts, openIdx)));
       continue;
     }
 
@@ -908,7 +932,7 @@ function parseBlocks(lines, opts){
         }
       }
       while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
-      frags.push('<pre><code>' + escText(buf.join('\n') + (buf.length ? '\n' : '')) + '</code></pre>\n');
+      frags.push(withLine('<pre><code>' + escText(buf.join('\n') + (buf.length ? '\n' : '')) + '</code></pre>\n', srcLineAttr(opts, codeStart)));
       continue;
     }
 
@@ -922,17 +946,18 @@ function parseBlocks(lines, opts){
     }
     if (h) {
       const lvl = h[1].length;
-      frags.push('<h' + lvl + '>' + renderInline(hContent, refs) + '</h' + lvl + '>\n');
+      frags.push(withLine('<h' + lvl + '>' + renderInline(hContent, refs) + '</h' + lvl + '>\n', srcLineAttr(opts, i)));
       i++; continue;
     }
 
     // тематический разрыв
     if (/^ {0,3}(?:- *){3,}$/.test(line) || /^ {0,3}(?:\* *){3,}$/.test(line) || /^ {0,3}(?:_ *){3,}$/.test(line)) {
-      frags.push('<hr />\n'); i++; continue;
+      frags.push(withLine('<hr />\n', srcLineAttr(opts, i))); i++; continue;
     }
 
     // цитата (с ленивым продолжением абзаца)
     if (depth < 50 && /^ {0,3}>/.test(line)) {
+      const qStart = i;
       const buf = [];
       const bufOrigin = opts.ctx ? [] : null;
       let paraOpen = false;
@@ -961,13 +986,14 @@ function parseBlocks(lines, opts){
       // в режиме сбора цитата разбирается (определения ссылок внутри цитат
       // регистрируются глобально), но не рендерится
       const quoteCtx = bufOrigin ? { origin: bufOrigin, fenced: opts.ctx.fenced, unclosedArr: opts.ctx.unclosedArr } : null;
-      const innerHtml = parseBlocks(buf, { refs, tight: false, depth: depth + 1, collect, ctx: quoteCtx });
-      frags.push(collect ? '' : '<blockquote>\n' + innerHtml + '</blockquote>\n');
+      const innerHtml = parseBlocks(buf, { refs, tight: false, depth: depth + 1, collect, ctx: quoteCtx, srcLines: opts.srcLines });
+      frags.push(collect ? '' : withLine('<blockquote>\n' + innerHtml + '</blockquote>\n', srcLineAttr(opts, qStart)));
       continue;
     }
 
     // GFM-таблица: заголовок содержит |, разделитель совпадает по числу ячеек
     if (line.indexOf('|') !== -1 && i + 1 < lines.length && isTableSep(expandTabs(lines[i + 1]))) {
+      const tStart = i;
       const head = splitCells(line);
       const sepCells = splitCells(expandTabs(lines[i + 1]));
       if (head.length === sepCells.length) {
@@ -977,21 +1003,22 @@ function parseBlocks(lines, opts){
         const rows = [];
         while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) { rows.push(splitCells(expandTabs(lines[i]))); i++; }
         const cell = (tag, c, a) => '<' + tag + (a ? ' align="' + a + '"' : '') + '>' + renderInline(c, refs) + '</' + tag + '>';
-        frags.push('<table><thead><tr>' + head.map((c, ci) => cell('th', c, aligns[ci])).join('') + '</tr></thead><tbody>' +
-          rows.map(r => '<tr>' + head.map((c, ci) => cell('td', r[ci] || '', aligns[ci])).join('') + '</tr>').join('') + '</tbody></table>\n');
+        frags.push(withLine('<table><thead><tr>' + head.map((c, ci) => cell('th', c, aligns[ci])).join('') + '</tr></thead><tbody>' +
+          rows.map(r => '<tr>' + head.map((c, ci) => cell('td', r[ci] || '', aligns[ci])).join('') + '</tr>').join('') + '</tbody></table>\n', srcLineAttr(opts, tStart)));
         continue;
       }
     }
 
     // список (многоабзацные пункты, ленивое продолжение, вложенность через рекурсию)
     if (depth < 50 && /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/.test(line)) {
-      const res = parseList(lines, i, refs, depth, opts.collect, opts.ctx);
-      frags.push(res.html); i = res.next; continue;
+      const res = parseList(lines, i, refs, depth, opts.collect, opts.ctx, opts.srcLines);
+      frags.push(withLine(res.html, srcLineAttr(opts, i))); i = res.next; continue;
     }
 
     // абзац (+ setext-заголовок: строки текста, затем === или ---)
     // строки с LAZY_MARK — ленивое продолжение из цитаты/списка: только текст,
     // подчёркиванием setext или новым блоком они быть не могут (правила спеки)
+    const paraStart = i;
     const buf = [];
     let setextLine = -1;
     let setext = 0;
@@ -1024,10 +1051,11 @@ function parseBlocks(lines, opts){
     }
     if (!rest.length) continue; // абзац целиком состоит из определений ссылок
     if (setextLine !== -1) {
-      frags.push('<h' + setext + '>' + renderInline(rest.map(x => x.replace(/[ \t]+$/, '')).join('\n'), refs) + '</h' + setext + '>\n');
+      frags.push(withLine('<h' + setext + '>' + renderInline(rest.map(x => x.replace(/[ \t]+$/, '')).join('\n'), refs) + '</h' + setext + '>\n', srcLineAttr(opts, paraStart)));
       i = setextLine + 1;
     } else {
-      frags.push(renderParagraph(rest, refs, tight));
+      // tight-абзац (внутри пункта) печатается без <p> — привязывается сам пункт
+      frags.push(withLine(renderParagraph(rest, refs, tight), tight ? '' : srcLineAttr(opts, paraStart)));
     }
   }
   // фрагменты склеиваются: блоки уже несут свой \n, tight-абзац — нет,
@@ -1043,19 +1071,22 @@ function parseBlocks(lines, opts){
 // parseMarkdown на том же тексте, поэтому «строки внутри кода» линтер определяет
 // теми же правилами, что и рендер: контейнеры, символ/длина закрывателя, info
 let lastFenceInfo = null;
-function parseMarkdown(text){
+function parseMarkdown(text, opts){
+  opts = opts || {};
   // NUL заменяется на U+FFFD (правило безопасности спеки); \x00 внутри —
   // служебный маркер ленивых строк (LAZY_MARK)
   const lines = text.replace(/\r\n?/g, '\n').replace(/\0/g, '\uFFFD').split('\n');
   // Два прохода, как в эталоне: сперва собираются определения ссылок
   // (регистрируются глобально, первое определение выигрывает), затем рендер.
   expandTabsCache = new Map();
+  emitSrcLines = !!opts.srcLines;
   const refs = {};
   parseBlocks(lines, { refs, collect: true, tight: false });
   // контекст маски заборов для линтера: параллельный массив исходных индексов
   const lintCtx = { origin: lines.map((_, k) => k), fenced: new Array(lines.length).fill(false), unclosedArr: [] };
-  const html = parseBlocks(lines, { refs, tight: false, ctx: lintCtx });
+  const html = parseBlocks(lines, { refs, tight: false, ctx: lintCtx, srcLines: opts.srcLines });
   expandTabsCache = null;
+  emitSrcLines = false;
   lastFenceInfo = { fenced: lintCtx.fenced, unclosed: lintCtx.unclosedArr.length > 0 };
   return html;
 }
@@ -1137,6 +1168,9 @@ const SAFE_ATTRS = {
 // Та же проверка схемы, что и в safeHref (белый список схем), чтобы два
 // эшелона фильтрации не расходились
 const LANG_CLASS_RE = /^language-[A-Za-z0-9_.+-]*$/;
+// Служебные data-атрибуты, выживающие санитайзер: привязка блока превью
+// к строке исходника (скролл-синк). Значение — число, записанное парсером.
+const KEEP_DATA_ATTRS = new Set(['data-md-line']);
 function sanitizeHTMLSafe(html){
   const tpl = document.createElement('template');
   tpl.innerHTML = String(html);
@@ -1162,7 +1196,8 @@ function sanitizeHTMLSafe(html){
     }
     const allowed = SAFE_ATTRS[name] || [];
     Array.from(node.attributes).forEach(a => {
-      if (!allowed.includes(a.name.toLowerCase())) node.removeAttribute(a.name);
+      const nm = a.name.toLowerCase();
+      if (!allowed.includes(nm) && !KEEP_DATA_ATTRS.has(nm)) node.removeAttribute(a.name);
     });
   }
   kill.forEach(el => el.remove());
@@ -1256,6 +1291,41 @@ const STYLE = [
 '@media (max-width:760px) { .md-fab-mobile { display:flex; align-items:center; justify-content:center; } .md-menubar button { padding:6px 8px; } .md-edit-row { flex-direction:column; } .md-toolbar { flex-direction:row; width:100%; height:44px; padding:0 8px; align-items:center; border-right:none; border-bottom:1px solid var(--md-border); overflow-x:auto; scrollbar-width:thin; } .md-toolbar button { flex:0 0 auto; } .md-preview-container { display:none; padding:14px; } .md-preview-content { border-radius:8px; padding:20px; } :host(.md-preview-mobile) .md-preview-container { display:block; } :host(.md-preview-mobile) .md-editor-container { display:none; } :host(.md-preview-mobile) .md-toolbar { display:none; } }',
 ].join('\n');
 
+/* ===== Скролл-синк: чистые функции сопоставления (тестируются без layout) =====
+   Якоря — блоки превью с data-md-line, отсортированные по номеру строки;
+   top — позиция блока относительно начала содержимого превью. Между соседними
+   якорями позиция интерполируется линейно: дописанная строчка над блоком
+   сдвигает и абзац, и его хвост, а не только верх документа. */
+// top-координата превью для строки исходника; bottomTop — координата «низа
+// документа» для хвоста после последнего якоря (null — не масштабировать)
+function lineToPreviewTop(anchors, line, totalLines, bottomTop){
+  const n = anchors.length;
+  let k = 0;
+  while (k + 1 < n && anchors[k + 1].line <= line) k++;
+  const a = anchors[k];
+  const b = k + 1 < n ? anchors[k + 1] : null;
+  if (b) {
+    const span = b.line - a.line;
+    return a.top + (span > 0 ? (line - a.line) / span : 0) * (b.top - a.top);
+  }
+  if (bottomTop != null && bottomTop > a.top) {
+    const after = Math.max(1, totalLines - 1 - a.line);
+    return a.top + Math.max(0, Math.min(1, (line - a.line) / after)) * (bottomTop - a.top);
+  }
+  return a.top;
+}
+// строка исходника для top-координаты превью; за последним якорем — его строка
+function previewTopToLine(anchors, top, totalLines){
+  const n = anchors.length;
+  let k = 0;
+  while (k + 1 < n && anchors[k + 1].top <= top) k++;
+  const a = anchors[k];
+  const b = k + 1 < n ? anchors[k + 1] : null;
+  if (!b) return a.line;
+  const span = b.top - a.top;
+  return a.line + (span > 0 ? (top - a.top) / span : 0) * (b.line - a.line);
+}
+
 /* ===== Компонент ===== */
 class MdEditor {
   constructor(root, opts){
@@ -1266,6 +1336,16 @@ class MdEditor {
     this.listeners = {};
     this.saveTimer = null;
     this.statusTimer = null;
+    // скролл-синк: метка программной прокрутки (гард от петли) и кэш якорей
+    this._lockedScroll = null;
+    this._lockedTop = 0;
+    this._anchorsCache = null;
+    this._lineHeightCache = 0;
+    this._resizeTimer = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObs = new ResizeObserver(() => this._onPaneResize());
+      this._resizeObs.observe(root);
+    }
 
     // Shadow DOM на корневом контейнере
     this.shadow = root.shadowRoot || root.attachShadow({ mode: 'open' });
@@ -1390,7 +1470,8 @@ class MdEditor {
       clearTimeout(this.saveTimer);
       this.saveTimer = setTimeout(() => this._persist(), 300);
     });
-    this.editor.addEventListener('scroll', () => this.syncMirror());
+    this.editor.addEventListener('scroll', () => { this.syncMirror(); this._syncFromEditor(); });
+    this.previewContainer.addEventListener('scroll', () => this._syncFromPreview());
     this.linterPanel.addEventListener('click', e => {
       const item = e.target.closest('.md-lint-item');
       if (!item) return;
@@ -1486,10 +1567,12 @@ class MdEditor {
     this._renderLinter(lint(t.text, lastFenceInfo));
     this.renderTabs();
     this.syncMirror();
+    this._syncAfterRender();
     this._emit('change', t.text);
   }
   _renderPreview(text){
-    this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text)));
+    this._anchorsCache = null;
+    this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text, { srcLines: true })));
     // Направление блоков предпросмотра не прописывается жёстко: они наследуют
     // направление документа от контейнера и следуют за кнопкой «Направление».
     // Разноязычные куски внутри строки расставляет двунаправленный алгоритм Unicode.
@@ -1568,6 +1651,92 @@ class MdEditor {
       this.updatePreview();
       this._status('Автоисправление: исправлено проблем \u2014 ' + fixes, 'ok');
     } else this._status('Нечего исправлять', 'info');
+  }
+
+  /* --- синхронная прокрутка редактор <-> превью ---
+     Прокрутка одной панели выставляет другой scrollTop по якорям data-md-line;
+     программная прокрутка помечается (элемент + ожидаемое значение), чтобы
+     ответное событие scroll не устроило петлю. Первый скролл-событие, значение
+     которого не совпало с ожидаемым, считается пользовательским и снимает метку. */
+  _syncEnabled(){
+    return !this.viewMode && !this.root.classList.contains('md-preview-mobile');
+  }
+  _lineHeight(){
+    if (this._lineHeightCache) return this._lineHeightCache;
+    const cs = getComputedStyle(this.editor);
+    let lh = parseFloat(cs.lineHeight);
+    if (!Number.isFinite(lh)) lh = parseFloat(cs.fontSize) * 1.65;
+    this._lineHeightCache = lh > 0 ? lh : 21;
+    return this._lineHeightCache;
+  }
+  _anchors(){
+    if (this._anchorsCache) return this._anchorsCache;
+    const base = this.preview.getBoundingClientRect();
+    const list = [];
+    this.preview.querySelectorAll('[data-md-line]').forEach(el => {
+      const line = +el.getAttribute('data-md-line');
+      if (Number.isFinite(line)) list.push({ line, top: el.getBoundingClientRect().top - base.top });
+    });
+    list.sort((x, y) => x.line - y.line);
+    this._anchorsCache = list;
+    return list;
+  }
+  _setScroll(el, top){
+    const v = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, top));
+    this._lockedScroll = el;
+    this._lockedTop = v;
+    el.scrollTop = v;
+  }
+  _syncFromEditor(){
+    const ed = this.editor;
+    if (this._lockedScroll === ed) {
+      if (Math.abs(ed.scrollTop - this._lockedTop) < 1) return;
+      this._lockedScroll = null;
+    }
+    if (!this._syncEnabled()) return;
+    const c = this.previewContainer;
+    const maxEd = ed.scrollHeight - ed.clientHeight;
+    if (ed.scrollTop <= 0) { this._setScroll(c, 0); return; }
+    const anchors = this._anchors();
+    if (!anchors.length) return;
+    const total = ed.value.split('\n').length;
+    const maxPv = c.scrollHeight - c.clientHeight;
+    // редактор досмотрен до конца — превью тоже до конца
+    if (maxEd > 0 && ed.scrollTop >= maxEd - 1) { this._setScroll(c, maxPv); return; }
+    const line = Math.min(total - 1, ed.scrollTop / this._lineHeight());
+    const bottomTop = maxPv - this.preview.offsetTop;
+    this._setScroll(c, this.preview.offsetTop + lineToPreviewTop(anchors, line, total, bottomTop));
+  }
+  _syncFromPreview(){
+    const c = this.previewContainer;
+    if (this._lockedScroll === c) {
+      if (Math.abs(c.scrollTop - this._lockedTop) < 1) return;
+      this._lockedScroll = null;
+    }
+    if (!this._syncEnabled()) return;
+    const anchors = this._anchors();
+    if (!anchors.length) return;
+    const ed = this.editor;
+    const maxPv = c.scrollHeight - c.clientHeight;
+    const maxEd = ed.scrollHeight - ed.clientHeight;
+    // превью досмотрено до конца — редактор тоже до конца
+    if (maxPv > 0 && c.scrollTop >= maxPv - 1) { this._setScroll(ed, maxEd); return; }
+    const total = ed.value.split('\n').length;
+    const line = previewTopToLine(anchors, c.scrollTop - this.preview.offsetTop, total);
+    this._setScroll(ed, line * this._lineHeight());
+  }
+  _syncAfterRender(){
+    this._anchorsCache = null;
+    if (!this._syncEnabled()) return;
+    if (this.editor.scrollTop <= 0) { this._setScroll(this.previewContainer, 0); return; }
+    this._syncFromEditor();
+  }
+  _onPaneResize(){
+    this._anchorsCache = null;
+    clearTimeout(this._resizeTimer);
+    this._resizeTimer = setTimeout(() => {
+      if (this._syncEnabled() && this.editor.scrollTop > 0) this._syncFromEditor();
+    }, 100);
   }
 
   /* --- статус --- */
@@ -1793,6 +1962,8 @@ class MdEditor {
   destroy(){
     clearTimeout(this.saveTimer);
     clearTimeout(this.statusTimer);
+    clearTimeout(this._resizeTimer);
+    if (this._resizeObs) this._resizeObs.disconnect();
     this.listeners = {};
     this.shadow.replaceChildren();
     this.root.classList.remove('md-view-mode');
@@ -1841,7 +2012,7 @@ class MdEditorElement extends HTMLElement {
 if (global.customElements && !customElements.get('md-editor'))
   customElements.define('md-editor', MdEditorElement);
 
-const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, _boot: boot };
+const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, _boot: boot };
 global.MdEditor = Object.assign(MdEditor, api, { mount });
 
 if (document.readyState === 'loading')

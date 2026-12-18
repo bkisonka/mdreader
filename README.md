@@ -132,6 +132,11 @@ ed.destroy();
   the excess.
 - **Live preview:** rendered next to the editor as a card; on narrow screens the toolbar becomes
   a horizontal strip and the floating ⇄ button toggles editor/preview.
+- **Synchronized scrolling:** the editor and the preview scroll together. The parser tags each
+  block with its source line; scrolling either pane aligns the other by those anchors, with
+  linear interpolation between neighboring blocks. Editor at the top or the bottom of the
+  document puts the preview at the same edge. Sync is off in view mode and on the stacked
+  narrow-screen layout (there is only one visible pane).
 - **Text direction (RTL):** the "Direction" button switches the document between left-to-right
   and right-to-left — the editor pane and the whole preview follow, tables and lists mirror
   themselves. The direction of a new document and of an opened file is detected from its first

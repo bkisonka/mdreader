@@ -2,7 +2,8 @@
  * Смоук-тесты md-editor.js на jsdom (без фреймворков — как и сам компонент).
  * Запуск: npm test  (или node test/md-editor.test.js)
  * Проверяют наблюдаемое поведение: парсер, санитайзер, линтер, вкладки,
- * персист, события, автоинициализацию (data-md-script, <md-editor>, md-ready).
+ * персист, события, автоинициализацию (data-md-script, <md-editor>, md-ready),
+ * привязку блоков к строкам исходника и маппинг скролл-синка.
  */
 const fs = require('fs');
 const path = require('path');
@@ -509,7 +510,9 @@ async function main() {
     const w = makeDom();
     const { el, ed } = mountFresh(w);
     const pv = () => el.shadowRoot.querySelector('.md-preview-content');
-    const html = () => pv().innerHTML;
+    // data-md-line — служебная привязка блока к строке исходника (скролл-синк);
+    // для проверок разметки она нормализуется, как target/rel в спеке
+    const html = () => pv().innerHTML.replace(/ data-md-line="\d+"/g, '');
     const has = re => re.test(html());
     ed.setValue('_курсив_ и __жирный__ и a_b_c и ***foo***');
     check('CM: _курсив_, __жирный__, a_b_c literal, ***foo***', has(/<em>курсив<\/em>/) &&
@@ -686,7 +689,9 @@ async function main() {
     const w = makeDom();
     const { el, ed } = mountFresh(w);
     const pv = () => el.shadowRoot.querySelector('.md-preview-content');
-    const html = () => pv().innerHTML;
+    // data-md-line — служебная привязка блока к строке исходника (скролл-синк);
+    // для проверок разметки она нормализуется, как target/rel в спеке
+    const html = () => pv().innerHTML.replace(/ data-md-line="\d+"/g, '');
     const has = re => re.test(html());
     // блок кода с отступом не может прервать абзац
     ed.setValue('текст\n    с отступом\nпродолжение');
@@ -809,6 +814,56 @@ async function main() {
       ' примеров прошло (провалено: ' + failed.join(',') + ')', failed.length === 0);
     check('спека 0.31.2: парсинг 652 примеров быстрее 5 с', Date.now() - t0 < 5000);
     check('спека 0.31.2: парсинг 652 примеров быстрее 5 с', Date.now() - t0 < 5000);
+  }
+
+  /* ===== 26. Скролл-синк: привязка блоков к строкам и маппинг позиций ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const html = w.MdEditor.parseMarkdown([
+      '# Заголовок', '',
+      'Абзац.', '',
+      '```js', 'code', '```', '',
+      '- пункт один', '- пункт два', '',
+      '> цитата', '',
+      '| a | b |', '|---|---|', '| 1 | 2 |', '',
+      '---', '',
+      'Хвост.',
+    ].join('\n'), { srcLines: true });
+    check('синк: h1 несёт data-md-line="0"', /<h1 data-md-line="0">/.test(html));
+    check('синк: абзац data-md-line="2"', /<p data-md-line="2">/.test(html));
+    check('синк: pre (забор) data-md-line="4"', /<pre data-md-line="4"><code class="language-js">/.test(html));
+    check('синк: ul и li несут строки пунктов', /<ul data-md-line="8">\n<li data-md-line="8">/.test(html) && /<li data-md-line="9">/.test(html));
+    check('синк: blockquote data-md-line="11"', /<blockquote data-md-line="11">/.test(html));
+    check('синк: абзац внутри цитаты знает свою строку', /<p data-md-line="11">/.test(html));
+    check('синк: table data-md-line="13"', /<table data-md-line="13">/.test(html));
+    check('синк: hr data-md-line="17"', /<hr data-md-line="17" \/>/.test(html));
+    check('синк: хвостовой абзац data-md-line="19"', /<p data-md-line="19">/.test(html));
+    // setext и блок кода с отступом тоже привязываются
+    check('синк: setext-заголовок', /<h1 data-md-line="0">/.test(w.MdEditor.parseMarkdown('Титул\n=====', { srcLines: true })));
+    check('синк: блок кода с отступом', /<pre data-md-line="0"><code>/.test(w.MdEditor.parseMarkdown('    код', { srcLines: true })));
+    // без опции вывод не меняется ни на байт — важна эквивалентность для спеки
+    const plain = w.MdEditor.parseMarkdown('# T\n\n- a\n- b\n\n> q\n\n    код');
+    check('синк: без srcLines в выводе нет атрибутов', !/data-md-line/.test(plain));
+    // санитайзер сохраняет служебный атрибут
+    ed.setValue('# Заголовок\n\nАбзац.');
+    const pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('синк: атрибут выжил санитайзер в DOM превью', !!pv.querySelector('h1[data-md-line="0"]') && !!pv.querySelector('p[data-md-line="2"]'));
+    // чистые функции сопоставления
+    const A = [{ line: 0, top: 0 }, { line: 2, top: 40 }, { line: 10, top: 200 }];
+    check('синк: маппинг строка→top на якоре', w.MdEditor.lineToPreviewTop(A, 2, 20, null) === 40);
+    check('синк: маппинг строка→top интерполяция', w.MdEditor.lineToPreviewTop(A, 6, 20, null) === 120);
+    check('синк: хвост после последнего якоря тянется к низу', w.MdEditor.lineToPreviewTop(A, 19, 20, 400) === 400);
+    check('синк: маппинг top→строка интерполяция', w.MdEditor.previewTopToLine(A, 120, 20) === 6);
+    check('синк: маппинг top→строка за последним якорем', w.MdEditor.previewTopToLine(A, 500, 20) === 10);
+    // синк включён в сплит-режиме, выключен в просмотре и на мобильной раскладке
+    check('синк: включён по умолчанию', ed._syncEnabled() === true);
+    ed.toggleView();
+    check('синк: выключен в режиме просмотра', ed._syncEnabled() === false);
+    ed.toggleView();
+    el.classList.add('md-preview-mobile');
+    check('синк: выключен на мобильной раскладке', ed._syncEnabled() === false);
+    el.classList.remove('md-preview-mobile');
   }
 
   /* ===== Итог ===== */
