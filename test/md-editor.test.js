@@ -1000,6 +1000,75 @@ async function main() {
     check('формулы: автофикс закрывает блок $$', ed.getValue().endsWith('$$'));
   }
 
+
+  /* ===== 29. Диаграммы mermaid → canvas ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const md = (s, hooks) => w.MdEditor.parseMarkdown(s, hooks ? { hooks: { diagram: true } } : undefined);
+
+    /* --- диспетчер: каждый из 12 типов даёт сцену --- */
+    const cases = {
+      'flowchart': 'flowchart TD\n    A[Начало] --> B{Готов?}\n    B -->|да| C[Конец]',
+      'graph': 'graph LR\n    X --- Y',
+      'state': 'stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running: start\n    Running --> [*]',
+      'sequence': 'sequenceDiagram\n    Alice->>Bob: Привет\n    Bob-->>Alice: Привет!',
+      'er': 'erDiagram\n    CUSTOMER ||--o{ ORDER : places',
+      'class': 'classDiagram\n    Animal <|-- Dog\n    class Dog {\n      +bark()\n    }',
+      'mindmap': 'mindmap\n  root((mind))\n    Ветка\n      Лист',
+      'gitgraph': 'gitGraph\n   commit id: "one"\n   branch develop\n   commit id: "two"\n   merge develop',
+      'pie': 'pie title Что едим\n    "Яблоки" : 42\n    "Груши" : 19',
+      'timeline': 'timeline\n    title История\n    section 2020\n      Событие : Деталь',
+      'journey': 'journey\n    title День\n    section Утро\n      Чай: 5: Я',
+      'gantt': 'gantt\n    title План\n    section A\n    Задача 1 :a1, 2024-01-01, 5d\n    Задача 2 :after a1, 3d',
+      'info': 'info\nТекст\nshowInfo',
+    };
+    let ok = 0;
+    const failedTypes = [];
+    for (const [name, src] of Object.entries(cases)) {
+      const r = w.MdEditor.diagramScene(src);
+      if (r && r.scene && r.scene.w > 0 && r.scene.h > 0) ok++;
+      else failedTypes.push(name);
+    }
+    check('диаграммы: 12 типов дают сцену (' + ok + '/12' + (failedTypes.length ? '; упало: ' + failedTypes.join(',') : '') + ')', ok === 12);
+    /* --- содержание сцены flowchart --- */
+    const flow = w.MdEditor.diagramScene(cases.flowchart).scene;
+    check('диаграммы: узлы прямоугольник и ромб', flow.items.some(i => i.op === 'rect') && flow.items.some(i => i.op === 'poly'));
+    check('диаграммы: подписи узлов и ребра', flow.texts.some(t => t.s === 'Начало') && flow.texts.some(t => t.s === 'да'));
+    check('диаграммы: рёбра линиями', flow.items.filter(i => i.op === 'curve' || i.op === 'line').length >= 2);
+    /* --- рёбра циклов и подграфы --- */
+    const cyc = w.MdEditor.diagramScene('flowchart TD\n    A --> B\n    B --> C\n    C --> A').scene;
+    check('диаграммы: цикл раскладывается', !!cyc);
+    const sg = w.MdEditor.diagramScene('flowchart TD\n    subgraph База\n      D1[Внутри]\n    end\n    A --> D1');
+    check('диаграммы: подграф — рамка', !!sg && sg.scene.items.some(i => i.op === 'rect' && i.dash));
+    /* --- фолбэк: битый исходник → null → код --- */
+    check('диаграммы: битая — null', w.MdEditor.diagramScene('flowchart TD\n    A->[B') === null);
+    check('диаграммы: неизвестный тип — null', w.MdEditor.diagramScene('chart TD\n    A-->B') === null);
+    check('диаграммы: битый фенс — код в выводе', md('```mermaid\nflowchart TD\n    A->[B\n```', true).includes('<pre><code class="language-mermaid">'));
+    /* --- интеграция: fence mermaid → плейсхолдер → canvas --- */
+    const html = md('```mermaid\nflowchart TD\n    A --> B\n```', true);
+    check('диаграммы: fence → плейсхолдер MD-DIAGRAM', html.includes('<MD-DIAGRAM data-src="' + encodeURIComponent('flowchart TD\n    A --> B') + '"></MD-DIAGRAM>'));
+    ed.setValue('```mermaid\nflowchart TD\n    A --> B\n```');
+    let pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('диаграммы: canvas в DOM превью', !!pv.querySelector('canvas.md-diagram-canvas'));
+    /* --- тумблер --- */
+    ed.toggleDiagrams();
+    pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('диаграммы: тумблер выключает рисунок', pv.querySelectorAll('canvas.md-diagram-canvas').length === 0 && !!pv.querySelector('code.language-mermaid'));
+    ed.toggleDiagrams();
+    pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('диаграммы: тумблер возвращает рисунок', pv.querySelectorAll('canvas.md-diagram-canvas').length === 1);
+    /* --- sanitizer: MD-DIAGRAM жив, чужие атрибуты сняты --- */
+    const frag = w.MdEditor.sanitizeHTMLSafe('<MD-DIAGRAM data-src="ok" data-evil="1" onclick="x()"></MD-DIAGRAM>');
+    const tmp = w.document.createElement('div');
+    tmp.appendChild(frag.cloneNode(true));
+    const dd = tmp.querySelector('md-diagram');
+    check('диаграммы: data-src жив, чужое снято', dd && dd.getAttribute('data-src') === 'ok' && !dd.hasAttribute('data-evil') && !dd.hasAttribute('onclick'));
+    /* --- классDef/style пропускаются --- */
+    const styled = w.MdEditor.diagramScene('flowchart TD\n    A --> B\n    classDef red fill:#f99;\n    style A color:red');
+    check('диаграммы: classDef/style не роняют разбор', !!styled);
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

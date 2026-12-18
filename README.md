@@ -126,6 +126,13 @@ ed.destroy();
 - **Linter:** highlights Markdown problems with safe auto-fixes: excess trailing whitespace,
   odd number of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed
   code fence, table rows with mismatched column counts (no autofix for the last one).
+- **Mermaid diagrams on canvas:** a `mermaid` fence is drawn as a real picture on a canvas,
+  by an own layout engine (a port of the md2ansi engine): flowchart/graph (shapes by their
+  brackets, subgraph frames, cycle edges in side lanes), state diagrams, sequence diagrams
+  (with activations, notes and loop/alt frames), ER and class diagrams, mindmaps, git graphs,
+  pie, timeline, journey, gantt (own calendar math) and info. What fails to parse is printed
+  as the source — never an error. The "⧉ Диаграммы" button switches between the picture and
+  the source; the choice is remembered.
 - **LaTeX formulas as SVG:** inline `$…$`, display `$$…$$`, `\(…\)`, `\[…\]` and the
   `math` fence are drawn as vector SVG right in the preview — fractions with a real rule,
   roots with a drawn radical, matrices, `\sum`/`\lim` with limits above and below,

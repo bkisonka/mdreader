@@ -971,6 +971,15 @@ function parseBlocks(lines, opts){
       // info-строка: экранирования/entities снимаются, берётся первое слово
       const info = unescapeString(f.info.replace(/[ \t]+$/, ''));
       const lang = info.split(/[ \t]/)[0];
+      // fence mermaid — диаграмма по векторной сцене; не удался разбор — код
+      if (lang === 'mermaid' && renderHooks && renderHooks.diagram) {
+        const src = content.join('\n');
+        const ph = diagramPlaceholder(src);
+        if (ph) {
+          frags.push(withLine(ph + '\n', srcLineAttr(opts, openIdx)));
+          continue;
+        }
+      }
       // fence math — тот же блок формулы, что $$ (порт blocks.rs)
       if (lang === 'math' && renderHooks && renderHooks.math) {
         frags.push(withLine('<MD-MATH data-src="' + encAttr(encodeURIComponent(content.join('\n'))) + '" data-display="1"></MD-MATH>\n', srcLineAttr(opts, openIdx)));
@@ -2694,10 +2703,1675 @@ function mathSourceHTML(body){
   return '<code class="language-math">' + escText(body) + '</code>';
 }
 
+
+/* ===== Диаграммы: mermaid → векторная сцена → canvas =====
+   Порт идеологии md2ansi: парсер типа → модель → раскладка → сцена примитивов;
+   «не распарсилось или не влезло — печатается исходник, никогда не ошибка».
+   Терминальный слой эталона (клетки, брайль, kitty) не портируется: canvas
+   рисует настоящие контуры. Единицы сцены — квадратные клетки: x и y в
+   клетках, текст занимает одну клетку по высоте; константы раскладки —
+   из эталона. */
+
+const DIAG_MAX_NODES = 200;
+const DIAG_MAX_EDGES = 400;
+const DIAG_LABEL_WRAP = 24;
+const DIAG_EDGE_WRAP = 16;
+const DIAG_TITLE_WRAP = 24;
+const DIAG_RANK_GAP = 2;   // клеток между слоями минимум
+const DIAG_NODE_GAP = 4;   // клеток между узлами одного слоя
+const DIAG_DUMMY_GAP = 2;
+const DIAG_FRAME_PAD = 2;
+const DIAG_BEND = 1.0;     // скругление поворотов ребра, в клетках
+
+/* --- текст: перенос по словам на ширину в клетках (порт width::fit) --- */
+function diagWrap(text, width){
+  const out = [];
+  for (const rawLine of String(text).split('\n')) {
+    const words = rawLine.split(/[ \t]+/).filter(w => w.length);
+    if (!words.length) { out.push(''); continue; }
+    let cur = '';
+    for (const w of words) {
+      if (!cur) { cur = w; continue; }
+      if ((cur + ' ' + w).length <= width) cur += ' ' + w;
+      else { out.push(cur); cur = w; }
+    }
+    if (cur) out.push(cur);
+  }
+  return out.length ? out : [''];
+}
+function diagWidest(lines){ return lines.reduce((a, l) => Math.max(a, l.length), 0); }
+
+/* --- векторная сцена: то, что рисует canvas-бэкенд (аналог trait Raster) --- */
+function DiagScene(){ this.w = 0; this.h = 0; this.items = []; this.texts = []; }
+DiagScene.prototype.line = function(x1, y1, x2, y2, stroke, dash){
+  this.items.push({ op: 'line', x1, y1, x2, y2, stroke: stroke || 1, dash: !!dash });
+};
+// ломаная со скруглением углов (radius в клетках)
+DiagScene.prototype.curve = function(pts, radius, stroke, dash){
+  if (pts.length >= 2) this.items.push({ op: 'curve', pts, radius: radius || 0, stroke: stroke || 1, dash: !!dash });
+};
+DiagScene.prototype.rect = function(x, y, w, h, r, dash, fill){
+  this.items.push({ op: 'rect', x, y, w, h, r: r || 0, dash: !!dash, fill: !!fill });
+};
+DiagScene.prototype.oval = function(cx, cy, rx, ry){
+  this.items.push({ op: 'oval', cx, cy, rx, ry });
+};
+DiagScene.prototype.poly = function(pts, close){
+  if (pts.length >= 2) this.items.push({ op: 'poly', pts, close: close !== false });
+};
+DiagScene.prototype.fillPoly = function(pts){
+  if (pts.length >= 2) this.items.push({ op: 'fill', pts });
+};
+// наконечники на концах ломаной: ends[0] — в начале, ends[1] — в конце
+DiagScene.prototype.arrowTips = function(pts, ends){
+  this.items.push({ op: 'tips', pts, ends });
+};
+DiagScene.prototype.text = function(x, y, s, opts){
+  this.texts.push(Object.assign({ x, y, s, anchor: 'middle' }, opts || {}));
+};
+
+/* --- canvas-бэкенд: сцена → элемент canvas (аналог impl Raster for Bitmap) --- */
+// Единица U — ширина клетки в CSS-пикселях; клетки квадратные, текст —
+// 0.72U по высоте. Фигуры и линии — currentColor (цвет текста превью),
+// рамки подграфов приглушены.
+const DIAG_CANVAS_UNIT_FONT = 0.78;
+function diagRenderCanvas(scene, U, color){
+  const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+  const cv = document.createElement('canvas');
+  const wPx = Math.ceil(scene.w * U), hPx = Math.ceil(scene.h * U);
+  cv.width = Math.max(1, Math.round(wPx * dpr));
+  cv.height = Math.max(1, Math.round(hPx * dpr));
+  cv.style.width = wPx + 'px';
+  cv.style.height = hPx + 'px';
+  cv.className = 'md-diagram-canvas';
+  cv.setAttribute('role', 'img');
+  const g = cv.getContext('2d');
+  if (!g) return cv;
+  g.scale(dpr, dpr);
+  g.strokeStyle = color;
+  g.fillStyle = color;
+  g.lineWidth = 1;
+  const lw = k => Math.max(1, k * U * 0.08);
+  const path = pts => {
+    g.beginPath();
+    g.moveTo(pts[0][0] * U, pts[0][1] * U);
+    for (let k = 1; k < pts.length; k++) g.lineTo(pts[k][0] * U, pts[k][1] * U);
+  };
+  const roundPath = (pts, r) => {
+    // ломаная со скруглёнными углами: дуги-квадратики на вершинах
+    const R = Math.min(r, 0.49) * U;
+    g.beginPath();
+    g.moveTo(pts[0][0] * U, pts[0][1] * U);
+    for (let k = 1; k < pts.length - 1; k++) {
+      const p = pts[k], prev = pts[k - 1], next = pts[k + 1];
+      const v1 = [p[0] - prev[0], p[1] - prev[1]], v2 = [next[0] - p[0], next[1] - p[1]];
+      const l1 = Math.hypot(v1[0], v1[1]) || 1, l2 = Math.hypot(v2[0], v2[1]) || 1;
+      const r1 = Math.min(R, l1 / 2), r2 = Math.min(R, l2 / 2);
+      g.lineTo((p[0] - v1[0] / l1 * r1) * U, (p[1] - v1[1] / l1 * r1) * U);
+      g.quadraticCurveTo(p[0] * U, p[1] * U, (p[0] + v2[0] / l2 * r2) * U, (p[1] + v2[1] / l2 * r2) * U);
+    }
+    const last = pts[pts.length - 1];
+    g.lineTo(last[0] * U, last[1] * U);
+  };
+  for (const it of scene.items) {
+    g.save();
+    if (it.dash) g.setLineDash([3.5 * U * 0.25, 3 * U * 0.25]);
+    if (it.op === 'line') {
+      g.lineWidth = lw(it.stroke);
+      g.beginPath(); g.moveTo(it.x1 * U, it.y1 * U); g.lineTo(it.x2 * U, it.y2 * U); g.stroke();
+    } else if (it.op === 'curve') {
+      g.lineWidth = lw(it.stroke);
+      roundPath(it.pts, it.radius);
+      g.stroke();
+    } else if (it.op === 'rect') {
+      g.lineWidth = lw(1);
+      g.beginPath();
+      if (g.roundRect) g.roundRect(it.x * U, it.y * U, it.w * U, it.h * U, (it.r || 0) * U);
+      else g.rect(it.x * U, it.y * U, it.w * U, it.h * U);
+      if (it.fill) { g.save(); g.globalAlpha = 0.12; g.fill(); g.restore(); }
+      g.stroke();
+    } else if (it.op === 'oval') {
+      g.lineWidth = lw(1);
+      g.beginPath();
+      g.ellipse(it.cx * U, it.cy * U, it.rx * U, it.ry * U, 0, 0, Math.PI * 2);
+      g.stroke();
+    } else if (it.op === 'poly') {
+      g.lineWidth = lw(1);
+      path(it.pts);
+      if (it.close) g.closePath();
+      g.stroke();
+    } else if (it.op === 'fill') {
+      path(it.pts);
+      g.closePath();
+      g.fill();
+    } else if (it.op === 'tips') {
+      // треугольные наконечники на концах ломаной, вдоль её направления
+      g.lineWidth = lw(1);
+      const tip = (p, q) => {
+        const dx = p[0] - q[0], dy = p[1] - q[1];
+        const l = Math.hypot(dx, dy) || 1;
+        const ux = dx / l, uy = dy / l;
+        const s = 0.7;
+        // остриё в p, крылья назад вдоль направления ребра
+        const bx = p[0] - ux * s, by = p[1] - uy * s;
+        g.beginPath();
+        g.moveTo(p[0] * U, p[1] * U);
+        g.lineTo((bx - uy * s * 0.45) * U, (by + ux * s * 0.45) * U);
+        g.lineTo((bx + uy * s * 0.45) * U, (by - ux * s * 0.45) * U);
+        g.closePath();
+        g.fill();
+      };
+      if (it.ends[0] && it.pts.length >= 2) tip(it.pts[0], it.pts[1]);
+      if (it.ends[1] && it.pts.length >= 2) tip(it.pts[it.pts.length - 1], it.pts[it.pts.length - 2]);
+    }
+    g.restore();
+  }
+  g.font = DIAG_CANVAS_UNIT_FONT * U + 'px ' + DIAG_FONT_FAMILY;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  for (const t of scene.texts) {
+    g.save();
+    if (t.dim) g.globalAlpha = 0.62;
+    if (t.anchor === 'start') g.textAlign = 'left';
+    else if (t.anchor === 'end') g.textAlign = 'right';
+    else g.textAlign = 'center';
+    g.fillText(t.s, t.x * U, t.y * U);
+    g.restore();
+  }
+  return cv;
+}
+const DIAG_FONT_FAMILY = "system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif";
+
+
+/* ===== Диаграммы: модель графа (порт flow.rs) ===== */
+// узел: {label, shape, cluster} — shape: rect|rounded|stadium|subroutine|
+// cylinder|circle|decision|hexagon|dot|bar; ребро: {from, to, label, stroke,
+// start, end, fromCard, toCard} — stroke: solid|dotted|thick, концы:
+// none|arrow|circle|cross|triangle|diamond|diamondfill
+function diagFlow(dir){
+  return { dir: dir || 'tb', nodes: [], edges: [], clusters: [] };
+}
+function diagNode(flow, label, shape, cluster){
+  const u = flow.nodes.length;
+  if (u >= DIAG_MAX_NODES) return -1;
+  flow.nodes.push({ label, shape: shape || 'rect', cluster: cluster === undefined ? -1 : cluster });
+  return u;
+}
+function diagEdge(flow, from, to, opts){
+  if (flow.edges.length >= DIAG_MAX_EDGES || from < 0 || to < 0) return -1;
+  flow.edges.push(Object.assign({ from, to, label: null, stroke: 'solid',
+    start: 'none', end: 'none', fromCard: null, toCard: null }, opts || {}));
+  return flow.edges.length - 1;
+}
+function diagDirIsVertical(dir){ return dir === 'tb' || dir === 'bt'; }
+function diagTurnDir(dir){ return { tb: 'lr', bt: 'lr', lr: 'tb', rl: 'tb' }[dir] || 'tb'; }
+
+/* ===== Диаграммы: Sugiyama-раскладка графа (порт layout.rs) =====
+   Слои без глобального оптимума: ранг — самый длинный путь от источников
+   (рёбра циклов помечаются при DFS и идут отдельной полосой); порядок в
+   слое — barycenter-проходы; позиция — медиана соседей с упаковкой.
+   Рёбра через несколько слоёв несут фиктивные узлы. Всё считается вдоль
+   потока (main) и поперёк (cross), на экран поворачивается в конце. */
+function diagLayout(flow, dir){
+  const vertical = diagDirIsVertical(dir);
+  const n = flow.nodes.length;
+  const edgeLines = flow.edges.map(e => diagWrap(e.label || '', DIAG_EDGE_WRAP));
+  // --- размеры узлов (клетки): подпись с полями, место портам на стороне ---
+  const degree = flow.nodes.map(() => [0, 0]);
+  for (const e of flow.edges) { degree[e.from][0]++; degree[e.to][1]++; }
+  const text = [], size = []; // size: [mainSize, crossSize] в клетках
+  for (let u = 0; u < n; u++) {
+    const node = flow.nodes[u];
+    let lines = diagWrap(node.label, DIAG_LABEL_WRAP);
+    const bare = node.shape === 'dot' || node.shape === 'bar';
+    const sideRoom = bare ? 1 : 2 * Math.max(degree[u][0], degree[u][1]) - 1 + 1;
+    const longest = diagWidest(lines);
+    let w = Math.max(longest + (node.shape === 'subroutine' || node.shape === 'hexagon' || node.shape === 'decision' ? 6 : 4), bare ? 3 : 5);
+    let h;
+    const round = node.shape === 'circle' && lines.length === 1 && longest <= 5;
+    if (node.shape === 'dot' || node.shape === 'bar') h = 3;
+    else if (node.shape === 'cylinder' || node.shape === 'decision') h = lines.length + 4;
+    else if (round) h = 3;
+    else h = lines.length + 2;
+    if (vertical) {
+      // порты на левой/правой стороне: узел не уже, чем нужно им
+      w = Math.max(w, sideRoom + 2);
+    } else {
+      // порты сверху/снизу: пустые строки выше и ниже текста, по очереди
+      let top = true;
+      const pad = node.shape === 'decision' || node.shape === 'cylinder' ? 2 : 0;
+      while (lines.length < sideRoom + pad) {
+        if (top) lines.unshift(''); else lines.push('');
+        top = !top;
+      }
+      h = Math.max(h, lines.length + (pad ? 2 : 0));
+    }
+    size.push(vertical ? [h, w] : [w, h]);
+    text.push(lines);
+  }
+  const mainSize = u => size[u][0], crossSize = u => size[u][1];
+
+  // --- слои: самый длинный путь, рёбра циклов назад ---
+  const adj = flow.nodes.map(() => []);
+  for (let ei = 0; ei < flow.edges.length; ei++) adj[flow.edges[ei].from].push(ei);
+  const rank = new Array(n).fill(0);
+  const back = flow.edges.map(() => false);
+  {
+    // DFS: ребро на узел в стеке — цикл; ранги — longest path по ацикличной части
+    const state = new Array(n).fill(0); // 0 свежий, 1 в стеке, 2 готов
+    const finish = [];
+    const dfs = u0 => {
+      const stack = [[u0, 0]];
+      state[u0] = 1;
+      while (stack.length) {
+        const top = stack[stack.length - 1];
+        const [u, ai] = top;
+        if (ai < adj[u].length) {
+          top[1]++;
+          const ei = adj[u][ai];
+          const v = flow.edges[ei].to;
+          if (state[v] === 1) back[ei] = true;
+          else if (state[v] === 0) { state[v] = 1; stack.push([v, 0]); }
+        } else {
+          state[u] = 2;
+          finish.push(u);
+          stack.pop();
+        }
+      }
+    };
+    for (let u = 0; u < n; u++) if (!state[u]) dfs(u);
+    // в порядке обратного завершения: ранг = max по входящим не-циклам
+    for (let k = finish.length - 1; k >= 0; k--) {
+      const u = finish[k];
+      for (const ei of adj[u]) {
+        if (back[ei]) continue;
+        const v = flow.edges[ei].to;
+        if (rank[v] < rank[u] + 1) rank[v] = rank[u] + 1;
+      }
+    }
+    // ребро в предка с меньшим рангом — тоже назад (после отрисовки рангов)
+    for (let ei = 0; ei < flow.edges.length; ei++) {
+      if (back[ei]) continue;
+      if (rank[flow.edges[ei].to] <= rank[flow.edges[ei].from]) back[ei] = true;
+    }
+  }
+
+
+  // --- фиктивные узлы: ребро через k слоёв — цепь из k участков ---
+  // item: {node: -1 | узел, rank, cross, wide, edge, pos}
+  const items = [];
+  const chains = [];   // chain[edge] = [itemId...] от источника к цели
+  for (let u = 0; u < n; u++) items.push({ node: u, rank: rank[u], cross: 0, wide: crossSize(u) });
+  for (let ei = 0; ei < flow.edges.length; ei++) {
+    const e = flow.edges[ei];
+    const chain = [e.from];
+    if (!back[ei]) {
+      for (let r = rank[e.from] + 1; r < rank[e.to]; r++) {
+        chain.push(items.length);
+        items.push({ node: -1, rank: r, cross: 0, wide: 1, edge: ei });
+      }
+    }
+    chain.push(back[ei] ? e.to : e.to);
+    chains.push(chain);
+  }
+  const ranks = [];
+  for (let id = 0; id < items.length; id++) {
+    const it = items[id];
+    while (ranks.length <= it.rank) ranks.push([]);
+    ranks[it.rank].push(id);
+  }
+
+  // --- порядок в слое: barycenter-проходы по соседям цепей ---
+  const prevOf = items.map(() => []), nextOf = items.map(() => []);
+  for (const chain of chains) {
+    for (let k = 0; k + 1 < chain.length; k++) {
+      nextOf[chain[k]].push(chain[k + 1]);
+      prevOf[chain[k + 1]].push(chain[k]);
+    }
+  }
+  for (let sweep = 0; sweep < 6; sweep++) {
+    const down = sweep % 2 === 0;
+    const seq = down ? ranks : [...ranks].reverse();
+    for (const layer of seq) {
+      const keys = layer.map(id => {
+        const nbrs = (down ? prevOf : nextOf)[id];
+        if (!nbrs.length) return items[id].cross;
+        return nbrs.reduce((a, x) => a + items[x].cross, 0) / nbrs.length;
+      });
+      layer.map((id, i) => [keys[i], i, id])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+        .forEach((x, i) => { layer[i] = x[2]; });
+    }
+  }
+  // начальные координаты: упаковка слева с зазорами
+  const packLayer = layer => {
+    let x = 0;
+    for (const id of layer) {
+      const half = Math.ceil(items[id].wide / 2);
+      items[id].cross = x + half;
+      x += items[id].wide + (items[id].node === -1 ? DIAG_DUMMY_GAP : DIAG_NODE_GAP);
+    }
+  };
+  ranks.forEach(packLayer);
+
+  // --- координаты: медиана соседей + упаковка, несколько проходов ---
+  for (let pass = 0; pass < 4; pass++) {
+    for (const layer of ranks) {
+      const wish = layer.map(id => {
+        const nbrs = pass % 2 === 0 ? prevOf[id] : nextOf[id];
+        if (!nbrs.length) return items[id].cross;
+        const sorted = nbrs.map(x => items[x].cross).sort((a, b) => a - b);
+        return sorted[Math.floor((sorted.length - 1) / 2)];
+      });
+      // упаковка в порядке слоя: каждый к желаемому, не дальше соседа слева
+      let x = -Infinity;
+      for (let i = 0; i < layer.length; i++) {
+        const id = layer[i];
+        const half = Math.ceil(items[id].wide / 2);
+        const gap = items[id].node === -1 ? DIAG_DUMMY_GAP : DIAG_NODE_GAP;
+        const left = i === 0 ? -Infinity : items[layer[i - 1]].cross + Math.ceil(items[layer[i - 1]].wide / 2) + gap + half;
+        items[id].cross = Math.max(left, wish[i], x);
+        x = items[id].cross + half - 1; // хвост текущего
+      }
+    }
+  }
+
+  // --- порты: рёбра узла упорядочены по цели; крайние расходятся от центра ---
+  const portsIn = flow.nodes.map(() => []), portsOut = flow.nodes.map(() => []);
+  chains.forEach((chain, ei) => {
+    const e = flow.edges[ei];
+    portsOut[e.from].push(ei);
+    portsIn[e.to].push(ei);
+  });
+  const portOffset = (u, ei, outgoing) => {
+    const arr = outgoing ? portsOut[u] : portsIn[u];
+    arr.sort((a, b) => {
+      const ca = items[chains[a][outgoing ? chains[a].length - 1 : 0]].cross;
+      const cb = items[chains[b][outgoing ? chains[b].length - 1 : 0]].cross;
+      return ca - cb;
+    });
+    const idx = arr.indexOf(ei);
+    const cnt = arr.length;
+    const center = Math.floor(crossSize(u) / 2);
+    return cnt === 1 ? center : center - (cnt - 1) + idx * 2;
+  };
+
+  // --- геометрия: вершины слоёв вдоль потока (высота слоя — по узлам) ---
+  const rankH = [];
+  for (let r = 0; r < ranks.length; r++) {
+    let h = 1;
+    for (const id of ranks[r]) if (items[id].node !== -1) h = Math.max(h, mainSize(items[id].node));
+    rankH.push(h);
+  }
+  const rankTop = [];
+  let yy = 0;
+  for (let r = 0; r < ranks.length; r++) { rankTop.push(yy); yy += rankH[r] + DIAG_RANK_GAP; }
+  const mainLen = Math.max(1, yy - DIAG_RANK_GAP);
+
+  // --- полосы рёбер циклов: за правым краем ---
+  let maxCross = 0;
+  for (const it of items) maxCross = Math.max(maxCross, it.cross + Math.ceil(it.wide / 2));
+  const backEdges = [];
+  for (let ei = 0; ei < flow.edges.length; ei++) if (back[ei]) backEdges.push(ei);
+  const laneX = k => maxCross + 2 + k * 2;
+  let crossLenAll = maxCross + (backEdges.length ? 2 + backEdges.length * 2 : 0);
+
+  // --- рамки подграфов вокруг членов кластера (вдоль/поперёк потока) ---
+  const frames = [];
+  if (flow.clusters.length) {
+    for (let ci = 0; ci < flow.clusters.length; ci++) {
+      let minR = Infinity, maxR = -Infinity, minC = Infinity, maxC = -Infinity;
+      for (const it of items) {
+        if (it.node !== -1 && flow.nodes[it.node].cluster === ci) {
+          minR = Math.min(minR, it.rank); maxR = Math.max(maxR, it.rank);
+          minC = Math.min(minC, it.cross - Math.ceil(it.wide / 2));
+          maxC = Math.max(maxC, it.cross + Math.ceil(it.wide / 2) - 1);
+        }
+      }
+      if (minR === Infinity) continue;
+      const c0 = minC - DIAG_FRAME_PAD, c1 = maxC + DIAG_FRAME_PAD + 1;
+      const m0 = rankTop[minR] - DIAG_FRAME_PAD, m1 = rankTop[maxR] + rankH[maxR] + DIAG_FRAME_PAD;
+      crossLenAll = Math.max(crossLenAll, c1);
+      frames.push({ m0, m1, c0, c1, label: flow.clusters[ci].label });
+    }
+  }
+  const mainLenAll = mainLen;
+
+  // --- маршруты рёбер: (вдоль, поперёк); повороты на дорожках в зазорах ---
+  const paths = [];
+  const gapTracks = new Map(); // зазор r → сколько дорожек занято
+  const trackAt = r => {
+    if (!gapTracks.has(r)) gapTracks.set(r, 0);
+    const t = gapTracks.get(r);
+    gapTracks.set(r, t + 1);
+    return t;
+  };
+  const nodePort = (u, ei, outgoing) => {
+    const off = portOffset(u, ei, outgoing);
+    const clamp = Math.max(1, Math.min(crossSize(u) - 2, off));
+    return {
+      along: outgoing ? rankTop[rank[u]] + mainSize(u) - 1 : rankTop[rank[u]],
+      cross: items[u].cross - Math.floor(crossSize(u) / 2) + clamp,
+    };
+  };
+  for (let ei = 0; ei < flow.edges.length; ei++) {
+    const e = flow.edges[ei];
+    const chain = chains[ei];
+    if (back[ei]) {
+      // ребро цикла: из источника в свою полосу за правым краем, по ней
+      // вдоль потока, назад к цели
+      const lane = backEdges.indexOf(ei);
+      const from = nodePort(e.from, ei, true);
+      const to = nodePort(e.to, ei, false);
+      const lx = laneX(lane);
+      paths.push([[from.along, from.cross], [from.along, lx], [to.along, lx], [to.along, to.cross]]);
+      continue;
+    }
+    const pts = [];
+    const startPort = nodePort(e.from, ei, true);
+    pts.push([startPort.along, startPort.cross]);
+    for (let k = 0; k + 1 < chain.length; k++) {
+      const a = items[chain[k]], b = items[chain[k + 1]];
+      const aBottom = a.node !== -1 ? rankTop[a.rank] + mainSize(a.node) - 1 : rankTop[a.rank];
+      const bTop = rankTop[b.rank];
+      const gapTop = aBottom + 1;
+      const gapH = bTop - gapTop;
+      if (a.cross === b.cross) { pts.push([bTop, a.cross]); continue; }
+      // горизонталь поворота на дорожке в зазоре
+      const t = trackAt(a.rank);
+      const ty = gapTop + Math.min(gapH - 1, t % Math.max(1, gapH));
+      pts.push([ty, a.cross]);
+      pts.push([ty, b.cross]);
+      pts.push([bTop, b.cross]);
+    }
+    paths.push(pts);
+  }
+
+  // --- на экран: BT и RL отражают ось потока ---
+  const screen = (main, cross) => {
+    if (dir === 'tb') return [cross, main];
+    if (dir === 'bt') return [cross, mainLenAll - 1 - main];
+    if (dir === 'lr') return [main, cross];
+    return [mainLenAll - 1 - main, cross];
+  };
+  const W = vertical ? crossLenAll : mainLenAll;
+  const H = vertical ? mainLenAll : crossLenAll;
+
+  /* --- рисунок в сцену --- */
+  const scene = new DiagScene();
+  scene.w = Math.max(1, W);
+  scene.h = Math.max(1, H);
+  const S = screen;
+  // левый-верхний угол прямоугольника на экране с учётом ориентации
+  const cornerRect = (m0, c0, mw, cw) => {
+    if (dir === 'tb') return { x: c0, y: m0, w: cw, h: mw };
+    if (dir === 'bt') return { x: c0, y: mainLenAll - mw - m0, w: cw, h: mw };
+    if (dir === 'lr') return { x: m0, y: c0, w: mw, h: cw };
+    return { x: mainLenAll - mw - m0, y: c0, w: mw, h: cw };
+  };
+  const nodeRect = u => cornerRect(rankTop[rank[u]], items[u].cross - Math.floor(crossSize(u) / 2), mainSize(u), crossSize(u));
+  const shapeStroke = (r, o) => {
+    const { x, y, w, h } = o;
+    switch (r) {
+      case 'rect': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, 0.15); break;
+      case 'rounded': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, Math.min((h - 1) / 2, 1.2)); break;
+      case 'stadium': scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, (h - 1) / 2); break;
+      case 'subroutine':
+        scene.rect(x + 0.5, y + 0.5, w - 1, h - 1, 0.15);
+        scene.line(x + 1.8, y + 0.5, x + 1.8, y + h - 0.5, 1);
+        scene.line(x + w - 1.8, y + 0.5, x + w - 1.8, y + h - 0.5, 1);
+        break;
+      case 'cylinder':
+        scene.line(x + 0.5, y + 1.4, x + 0.5, y + h - 1.4, 1);
+        scene.line(x + w - 0.5, y + 1.4, x + w - 0.5, y + h - 1.4, 1);
+        scene.curve([[x + 0.5, y + h - 1.4], [(x + w / 2), y + h - 0.4], [x + w - 0.5, y + h - 1.4]], 0, 1);
+        scene.oval(x + w / 2, y + 1.4, (w - 1) / 2, 0.9);
+        break;
+      case 'circle': case 'dot':
+        scene.oval(x + w / 2, y + h / 2, (w - 1) / 2, (h - 1) / 2);
+        break;
+      case 'bar':
+        scene.rect(x + 0.5, y + h / 2 - 0.4, w - 1, 0.8, 0.2, false, true);
+        break;
+      case 'decision':
+        scene.poly([[x + w / 2, y + 0.5], [x + w - 0.5, y + h / 2], [x + w / 2, y + h - 0.5], [x + 0.5, y + h / 2]]);
+        break;
+      case 'hexagon':
+        scene.poly([[x + 2, y + 0.5], [x + w - 2, y + 0.5], [x + w - 0.5, y + h / 2], [x + w - 2, y + h - 0.5], [x + 2, y + h - 0.5], [x + 0.5, y + h / 2]]);
+        break;
+    }
+  };
+  // рамки подграфов — приглушённые
+  for (const f of frames) {
+    const r = cornerRect(f.m0, f.c0, f.m1 - f.m0, f.c1 - f.c0);
+    scene.rect(r.x, r.y, r.w, r.h, 0.3, true);
+    if (f.label) scene.text(r.x + 2, r.y + 1, f.label, { anchor: 'start', dim: true });
+  }
+  // рёбра: косые от порта к порту для соседних слоёв, колено для дальних
+  for (let ei = 0; ei < flow.edges.length; ei++) {
+    const e = flow.edges[ei];
+    const pts = paths[ei].map(p => S(p[0], p[1]));
+    const stroke = e.stroke === 'dotted' ? 1 : e.stroke === 'thick' ? 2 : 1;
+    const straight = pts.length === 2;
+    scene.curve(pts, straight ? 0 : DIAG_BEND, stroke, e.stroke === 'dotted');
+    // наконечник по умолчанию для стрелочных типов уже в e.end
+    const tips = [e.start === 'arrow' || e.start === 'triangle', e.end === 'arrow' || e.end === 'triangle'];
+    if (tips[0] || tips[1]) scene.arrowTips(pts, tips);
+    // прочие концы: круг/крест/ромб у соответствующего конца
+    const drawEnd = (which) => {
+      const end = which === 0 ? e.start : e.end;
+      const p = which === 0 ? pts[0] : pts[pts.length - 1];
+      const q = which === 0 ? pts[1] : pts[pts.length - 2];
+      const dx = p[0] - q[0], dy = p[1] - q[1];
+      const l = Math.hypot(dx, dy) || 1;
+      const ux = dx / l, uy = dy / l;
+      if (end === 'circle') {
+        scene.oval(p[0] - ux * 0.3, p[1] - uy * 0.3, 0.28, 0.28);
+      } else if (end === 'cross') {
+        scene.line(p[0] - ux * 0.25 - uy * 0.25, p[1] - uy * 0.25 + ux * 0.25, p[0] + ux * 0.25 + uy * 0.25, p[1] + uy * 0.25 - ux * 0.25, 1);
+        scene.line(p[0] - ux * 0.25 + uy * 0.25, p[1] - uy * 0.25 - ux * 0.25, p[0] + ux * 0.25 - uy * 0.25, p[1] + uy * 0.25 + ux * 0.25, 1);
+      } else if (end === 'diamond' || end === 'diamondfill') {
+        const s2 = 0.4;
+        const poly2 = [
+          [p[0], p[1]],
+          [p[0] - ux * s2 - uy * s2, p[1] - uy * s2 + ux * s2],
+          [p[0] - ux * s2 * 2, p[1] - uy * s2 * 2],
+          [p[0] - ux * s2 + uy * s2, p[1] - uy * s2 - ux * s2],
+        ];
+        if (end === 'diamondfill') scene.fillPoly(poly2);
+        else scene.poly(poly2);
+      }
+    };
+    drawEnd(0); drawEnd(1);
+    // карточности ER — текст у концов
+    if (e.fromCard) scene.text(pts[0][0] + (pts[1][0] - pts[0][0]) * 0.12, pts[0][1] + (pts[1][1] - pts[0][1]) * 0.12 - 0.4, e.fromCard, { dim: true });
+    if (e.toCard) scene.text(pts[pts.length - 1][0] + (pts[pts.length - 2][0] - pts[pts.length - 1][0]) * 0.12, pts[pts.length - 1][1] + (pts[pts.length - 2][1] - pts[pts.length - 1][1]) * 0.12 - 0.4, e.toCard, { dim: true });
+    // подпись ребра — над серединой пути
+    if (e.label) {
+      const k = Math.floor(pts.length / 2);
+      const mid = pts.length % 2 ? pts[k] : [(pts[k - 1][0] + pts[k][0]) / 2, (pts[k - 1][1] + pts[k][1]) / 2];
+      for (let li = 0; li < edgeLines[ei].length; li++)
+        scene.text(mid[0], mid[1] - 0.4 - (edgeLines[ei].length - 1 - li) * 0.9, edgeLines[ei][li], { dim: true });
+    }
+  }
+  // узлы: контур + подпись
+  for (let u = 0; u < n; u++) {
+    const o = nodeRect(u);
+    shapeStroke(flow.nodes[u].shape, o);
+    const lines = text[u];
+    const lh = 1;
+    const y0 = o.y + o.h / 2 - (lines.length - 1) * lh / 2;
+    for (let li = 0; li < lines.length; li++)
+      scene.text(o.x + o.w / 2, y0 + li * lh, lines[li]);
+  }
+  return { scene, width: scene.w, height: scene.h };
+}
+
+/* ===== Диаграммы: парсеры графового семейства → Flow =====
+   Разбор строгий: строка, которую нельзя понять (и нельзя пропустить по
+   правилам — classDef, note, …), роняет весь разбор, и диаграмма честно
+   печатается исходником. */
+
+function diagStripBr(s){
+  return s.replace(/<br\s*\/?>/gi, '\n').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+}
+function diagUnquote(s){
+  s = s.trim();
+  if (s.length >= 2 && ((s[0] === '"' && s.endsWith('"')) || (s[0] === "'" && s.endsWith("'")))) return s.slice(1, -1);
+  return s;
+}
+
+/* --- flowchart / graph --- */
+const DIAG_FLOW_EDGE_RE = /\s*(<-->|o--o|x--x|-\.->|-\.-|--o|--x|o--|x--|==>|===|-->|---|--|~~~)\s*/g;
+function diagFlowEdgeKind(op){
+  // → {stroke, start, end}
+  if (op === '<-->') return { stroke: 'solid', start: 'arrow', end: 'arrow' };
+  if (op.startsWith('-.')) return { stroke: 'dotted', start: 'none', end: op.endsWith('>') ? 'arrow' : 'none' };
+  if (op.startsWith('==')) return { stroke: 'thick', start: 'none', end: op.endsWith('>') ? 'arrow' : 'none' };
+  if (op === 'o--o') return { stroke: 'solid', start: 'circle', end: 'circle' };
+  if (op === 'x--x') return { stroke: 'solid', start: 'cross', end: 'cross' };
+  if (op === '--o') return { stroke: 'solid', start: 'none', end: 'circle' };
+  if (op === '--x') return { stroke: 'solid', start: 'none', end: 'cross' };
+  if (op === 'o--') return { stroke: 'solid', start: 'circle', end: 'none' };
+  if (op === 'x--') return { stroke: 'solid', start: 'cross', end: 'none' };
+  if (op === '-->') return { stroke: 'solid', start: 'none', end: 'arrow' };
+  if (op === '~~~') return { stroke: 'solid', start: 'none', end: 'none', invisible: true };
+  return { stroke: 'solid', start: 'none', end: 'none' };
+}
+// ссылка на узел: id с фигурой или без; возвращает {id, label, shape}
+const DIAG_NODE_SHAPES = [
+  ['([', '])', 'stadium'], ['[[', ']]', 'subroutine'], ['[(', ')]', 'cylinder'],
+  ['((', '))', 'circle'], ['{{', '}}', 'hexagon'],
+  ['{', '}', 'decision'], ['[', ']', 'rect'], ['(', ')', 'rounded'],
+];
+function diagFlowNodeRef(s){
+  s = s.trim();
+  const m = /^([A-Za-z0-9_\u0400-\u04FF-]+)/.exec(s);
+  if (!m) return null;
+  let rest = s.slice(m[1].length);
+  let shape = 'rect', label = m[1];
+  if (rest[0] === '"') {
+    const q = /^"((?:[^"\\]|\\.)*)"/.exec(rest);
+    if (!q) return null;
+    label = q[1];
+    rest = rest.slice(q[0].length);
+  }
+  for (const [open, close, sh] of DIAG_NODE_SHAPES) {
+    if (!rest.startsWith(open)) continue;
+    const body = rest.slice(open.length);
+    if (!body.endsWith(close)) return null;
+    const inner = body.slice(0, body.length - close.length);
+    if (!inner.trim()) return null;
+    shape = sh;
+    label = inner.trim();
+    break;
+  }
+  if (rest && !DIAG_NODE_SHAPES.some(x => rest.startsWith(x[0]))) return null;
+  if (rest && DIAG_NODE_SHAPES.every(x => !rest.startsWith(x[0]))) return null;
+  return { id: m[1], label: diagStripBr(diagUnquote(label)).trim(), shape };
+}
+function diagParseFlow(src){
+  const lines = src.split('\n').map(l => l.trim());
+  const head = /^(flowchart|graph)\s+([TBLRD][TBLRD])\b/i.exec(lines[0] || '');
+  if (!head) return null;
+  // TD — синоним tb (как и в mermaid)
+  const flow = diagFlow({ td: 'tb' }[head[2].toLowerCase()] || head[2].toLowerCase());
+  const ids = new Map(); // id → индекс узла
+  const SKIP = /^(classDef|class\s|style\s|click\s|linkStyle\s|%%)/;
+  const nodeOf = (raw, cluster) => {
+    const ref = diagFlowNodeRef(raw);
+    if (!ref) return -1;
+    if (ids.has(ref.id)) {
+      const u = ids.get(ref.id);
+      if (ref.shape !== 'rect' || ref.label !== ref.id) {
+        flow.nodes[u].label = ref.label;
+        flow.nodes[u].shape = ref.shape;
+      }
+      return u;
+    }
+    const u = diagNode(flow, ref.label, ref.shape, cluster);
+    if (u === -1) return -1;
+    ids.set(ref.id, u);
+    return u;
+  };
+  let cluster = -1;
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    if (!line || line.startsWith('%%')) continue;
+    if (SKIP.test(line)) continue;
+    if (/^end$/i.test(line)) { cluster = -1; continue; }
+    const sg = /^subgraph\s+(.*)$/.exec(line);
+    if (sg) {
+      if (cluster !== -1) return null; // вложенные подграфы — исходник
+      const title = diagUnquote(sg[1].replace(/\[[^\]]*\]$/, '').trim() || sg[1]);
+      if (flow.clusters.length >= 8) return null;
+      flow.clusters.push({ label: diagStripBr(title) });
+      cluster = flow.clusters.length - 1;
+      continue;
+    }
+    if (/^direction\s+[TBLRD]$/i.test(line)) continue;
+    if (line.includes('~~~')) continue; // невидимая связь — не рисуется
+    // цепочка рёбер: разбить по операторам, узлы — между ними
+    DIAG_FLOW_EDGE_RE.lastIndex = 0;
+    const parts = [];
+    let last = 0, m2;
+    while ((m2 = DIAG_FLOW_EDGE_RE.exec(line))) {
+      parts.push({ text: line.slice(last, m2.index), op: m2[0].trim() });
+      last = m2.index + m2[0].length;
+    }
+    if (!parts.length) {
+        // отдельное определение узла (возможно через &, метка в кавычках)
+      for (const piece of splitTop(line, '&')) {
+        if (!piece.trim()) return null;
+        if (nodeOf(piece, cluster) === -1) return null;
+      }
+      continue;
+    }
+    parts.push({ text: line.slice(last), op: null });
+    // подпись формы «-- text -->»: текст между двумя операторами сливается
+    // в подпись первого
+    for (let i = 0; i + 1 < parts.length; i++) {
+      const a = parts[i], b = parts[i + 1];
+      if ((a.op === '--' || a.op === '==' || a.op === '-.-' || a.op === '-.') &&
+          (b.op === '-->' || b.op === '==>' || b.op === '-.->')) {
+        a.labelText = b.text;
+        a.op = b.op;
+        parts.splice(i + 1, 1);
+      }
+    }
+    // подпись ребра: -- text --> и -->|text|
+    let prev = -1;
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      let left = parts[i].text, right = parts[i + 1].text, op = parts[i].op;
+      let label = parts[i].labelText || null;
+      // подпись сразу после стрелки: -->|text|
+      if (!label) {
+        const pipeLead = /^\s*\|([^|]*)\|\s*/.exec(right);
+        if (pipeLead) { label = pipeLead[1]; right = right.slice(pipeLead[0].length); }
+      }
+      const pipe = /\|([^|]*)\|/.exec(op);
+      if (pipe) { label = pipe[1]; op = op.replace(/\|[^|]*\|/, ''); }
+      else {
+        const dash = /^(--|==|-\.|-)\s+(.*)\s+(-->|==>|-\.-?>)$/.exec(op) ||
+          (/^(--|==)\s+(.*)$/.test(op) && false ? null : null);
+        if (dash) { label = dash[2]; op = dash[1] + dash[3]; }
+      }
+      // цель может тянуть подпись «-- text -->» с соседним куском текста
+      if (!label && (op === '--' || op === '==' || op === '-.-' || op === '-.')) {
+        const m3 = /^(.*\S)\s+(-->|==>|-\.->)$/.exec(right);
+        if (m3) {
+          label = m3[1];
+          right = '';
+          op = m3[2];
+          if (op === '-.->' && op.includes('--')) op = '-.->';
+        }
+      }
+      const kind = diagFlowEdgeKind(op);
+      const from = prev !== -1 ? prev : nodeOf(left, cluster);
+      if (from === -1) return null;
+      for (const piece of splitTop(right, '&')) {
+        const to = nodeOf(piece, cluster);
+        if (to === -1) return null;
+        if (diagEdge(flow, from, to, Object.assign({ label }, kind)) === -1) return null;
+        prev = to;
+        if (piece !== right.trim()) prev = -1; // ветвление: следующий узел слева
+      }
+      if (right.includes('&')) prev = -1;
+    }
+  }
+  return flow.nodes.length ? flow : null;
+}
+// разбиение по разделителю верхнего уровня (без скобочной логики — mermaid
+// метки со «&» внутри кавычек редки: сначала кавычки вырезаются)
+function splitTop(s, sep){
+  const out = [];
+  let cur = '', inQ = null;
+  for (const ch of s) {
+    if (inQ) { cur += ch; if (ch === inQ) inQ = null; continue; }
+    if (ch === '"' || ch === "'") { inQ = ch; cur += ch; continue; }
+    if (ch === sep) { out.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+/* --- stateDiagram(-v2) --- */
+function diagParseState(src){
+  const lines = src.split('\n').map(l => l.trim());
+  if (!/^stateDiagram(-v2)?$/.test(lines[0] || '')) return null;
+  const flow = diagFlow('tb');
+  const ids = new Map();
+  const composites = new Map(); // имя → представительный узел
+  const SKIP = /^(note|classDef|class\s|style\s|%%)/;
+  let inNote = false, inComposite = null;
+  let startCount = 0;
+  const nodeOf = raw => {
+    raw = raw.trim();
+    if (raw === '[*]') {
+      const id = '[*]#' + (startCount++);
+      const u = diagNode(flow, '', 'dot');
+      if (u === -1) return -1;
+      ids.set(id, u);
+      return u;
+    }
+    if (composites.has(raw)) return composites.get(raw);
+    if (ids.has(raw)) return ids.get(raw);
+    const u = diagNode(flow, raw, 'rounded');
+    if (u === -1) return -1;
+    ids.set(raw, u);
+    return u;
+  };
+  for (let k = 1; k < lines.length; k++) {
+    let line = lines[k];
+    if (!line || line.startsWith('%%')) continue;
+    if (inNote) { if (/^end ?note$/.test(line)) inNote = false; continue; }
+    if (SKIP.test(line)) continue;
+    if (inComposite !== null) {
+      if (/^}\s*$/.test(line)) { inComposite = null; continue; }
+      // направление и вложенные композиты внутри — исходник
+      if (/^(state\s+\w+\s*\{|\[\*\]\s*-->|direction\b)/.test(line)) return null;
+    }
+    const comp = /^state\s+([A-Za-z0-9_]+)\s*\{$/.exec(line);
+    if (comp) {
+      const name = comp[1];
+      // первый следующий узел — представитель композита
+      inComposite = name;
+      if (!ids.has(name) && !composites.has(name)) composites.set(name, null);
+      continue;
+    }
+    const trans = /^(.+?)\s*-->\s*(.+?)(?:\s*:\s*(.*))?$/.exec(line);
+    if (trans) {
+      const from = nodeOf(trans[1]), to = nodeOf(trans[2]);
+      if (from === -1 || to === -1) return null;
+      if (inComposite !== null) {
+        // представитель композита — первый узел внутри
+        if (composites.get(inComposite) === null) composites.set(inComposite, from);
+      }
+      diagEdge(flow, from, to, { label: trans[3] ? diagStripBr(trans[3].trim()) : null });
+      continue;
+    }
+    const def = /^state\s+(.+?)(?:\s*<<(\w+)>>)?$/.exec(line);
+    if (def) {
+      // state X: метка/алиас — узел с именем; <<choice>>/<<fork>>/<<join>>
+      const nm = def[1].trim();
+      const shape = def[2] === 'choice' ? 'decision' : (def[2] === 'fork' || def[2] === 'join') ? 'bar' : 'rounded';
+      if (!ids.has(nm)) {
+        const u = diagNode(flow, nm, shape);
+        if (u === -1) return null;
+        ids.set(nm, u);
+      }
+      continue;
+    }
+    if (/^\[\*\]\s*:\s*/.test(line)) continue;
+    return null; // непонятная строка — исходник
+  }
+  // композиты без представителя — рамка без узла: пропустить
+  return flow.nodes.length ? flow : null;
+}
+
+/* --- erDiagram --- */
+function diagParseER(src){
+  const lines = src.split('\n').map(l => l.trim());
+  if (!/^erDiagram$/.test(lines[0] || '')) return null;
+  const flow = diagFlow('lr');
+  const ids = new Map();
+  const CARD = t => ({ '|o': '0..1', 'o|': '0..1', '||': '1', '}o': '0..*', 'o{': '0..*', '}|': '1..*', '|{': '1..*' }[t] || null);
+  const nodeOf = name => {
+    if (ids.has(name)) return ids.get(name);
+    const u = diagNode(flow, name, 'rect');
+    if (u === -1) return -1;
+    ids.set(name, u);
+    return u;
+  };
+  let inAttr = null, attrLines = null;
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    if (!line || line.startsWith('%%')) continue;
+    if (inAttr !== null) {
+      if (/^}\s*$/.test(line)) {
+        const u = ids.get(inAttr);
+        if (u !== undefined && attrLines.length) flow.nodes[u].label = inAttr + '\n' + attrLines.join('\n');
+        inAttr = null; attrLines = null;
+        continue;
+      }
+      const am = /^([\w-]+)\s+([\w-]+)(?:\s+(PK|FK|UK))?(?:\s+"[^"]*")?$/.exec(line);
+      if (am) attrLines.push(am[2] + (am[3] ? ' (' + am[3] + ')' : ''));
+      else return null;
+      continue;
+    }
+    const attr = /^([\w-]+)\s*\{$/.exec(line);
+    if (attr) {
+      if (!ids.has(attr[1])) nodeOf(attr[1]);
+      inAttr = attr[1]; attrLines = [];
+      continue;
+    }
+    const rel = /^([\w-]+)\s+([|o}{]{2})\s*(--|\.\.)\s*([|o}{]{2})\s+([\w-]+)(?:\s*:\s*(?:"([^"]*)"|(.+)))?$/.exec(line);
+    if (rel) {
+      const from = nodeOf(rel[1]), to = nodeOf(rel[5]);
+      if (from === -1 || to === -1) return null;
+      diagEdge(flow, from, to, {
+        label: (rel[6] || rel[7] || '').trim() || null,
+        stroke: rel[3] === '..' ? 'dotted' : 'solid',
+        fromCard: CARD(rel[2]), toCard: CARD(rel[4]),
+        start: 'none', end: 'none',
+      });
+      continue;
+    }
+    if (/^subgraph\b/.test(line)) return null; // подграфы — исходник
+    return null;
+  }
+  return flow.nodes.length ? flow : null;
+}
+
+/* --- classDiagram --- */
+function diagParseClass(src){
+  const lines = src.split('\n').map(l => l.trim());
+  if (!/^classDiagram(-v2)?$/.test(lines[0] || '')) return null;
+  const flow = diagFlow('tb');
+  const ids = new Map();
+  const SKIP = /^(note|classDef|cssClass|style\s|callback|click|link\s|%%)/;
+  let inBlock = null, blockName = null, blockLines = null;
+  const nodeOf = raw => {
+    // generic Name~T~ остаётся в имени
+    const name = raw.trim();
+    if (ids.has(name)) return ids.get(name);
+    const u = diagNode(flow, name, 'rect');
+    if (u === -1) return -1;
+    ids.set(name, u);
+    return u;
+  };
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    if (!line || line.startsWith('%%')) continue;
+    if (SKIP.test(line)) continue;
+    if (inBlock !== null) {
+      if (/^}\s*$/.test(line)) {
+        const u = ids.get(blockName);
+        if (u !== undefined && blockLines.length) flow.nodes[u].label = blockLines.join('\n');
+        inBlock = null;
+        continue;
+      }
+      blockLines.push(line);
+      continue;
+    }
+    const block = /^(?:class\s+)?([\w~]+)\s*\{$/.exec(line);
+    if (block) {
+      if (!ids.has(block[1])) nodeOf(block[1]);
+      inBlock = block[1]; blockName = block[1]; blockLines = [];
+      continue;
+    }
+    const decl = /^class\s+([\w~]+)(?:\s*<<(\w+)>>)?$/.exec(line);
+    if (decl) {
+      const u = nodeOf(decl[1]);
+      if (u === -1) return null;
+      if (decl[2]) flow.nodes[u].label = '<<' + decl[2] + '>>\n' + decl[1];
+      continue;
+    }
+    const rel = /^([\w~]+)\s*(?:"([^"]*)")?\s*(<\|--|\*--|o--|-->|\.\.|-->|--|\.\.>|\.\|--|<\|--)\s*(?:"([^"]*)")?\s*([\w~]+)(?:\s*:\s*(.*))?$/.exec(line);
+    if (rel) {
+      const from = nodeOf(rel[1]), to = nodeOf(rel[5]);
+      if (from === -1 || to === -1) return null;
+      const op = rel[3];
+      let opts = { label: (rel[6] || '').trim() || null, fromCard: rel[2] || null, toCard: rel[4] || null };
+      if (op === '<|--') opts = Object.assign(opts, { start: 'none', end: 'triangle', stroke: 'solid' });
+      else if (op === '*--') opts = Object.assign(opts, { start: 'diamondfill', end: 'none', stroke: 'solid' });
+      else if (op === 'o--') opts = Object.assign(opts, { start: 'diamond', end: 'none', stroke: 'solid' });
+      else if (op === '-->') opts = Object.assign(opts, { start: 'none', end: 'arrow', stroke: 'solid' });
+      else if (op === '..>') opts = Object.assign(opts, { start: 'none', end: 'arrow', stroke: 'dotted' });
+      else opts = Object.assign(opts, { stroke: op === '..' ? 'dotted' : 'solid' });
+      diagEdge(flow, from, to, opts);
+      continue;
+    }
+    if (/^namespace\b/.test(line)) return null;
+    // одиночный член без блока — ignore
+    return null;
+  }
+  return flow.nodes.length ? flow : null;
+}
+
+
+/* ===== Диаграммы: собственные раскладки (не графовые) ===== */
+// Вспомогательное: сцена «текст в клетках» — строка занимает 1 клетку
+function diagTextBox(scene, x, y, s, opts){
+  scene.text(x, y, s, opts);
+  return s.length;
+}
+
+/* --- sequenceDiagram (+ ZenUML через zenuml → seq-текст) --- */
+function diagParseSeq(src){
+  const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+  if (!/^(sequenceDiagram|zenuml)$/.test(lines[0] || '')) return null;
+  const actors = []; // {name, label}
+  const ai = new Map();
+  const actorOf = name => {
+    if (ai.has(name)) return ai.get(name);
+    const u = actors.length;
+    if (u >= 24) return -1;
+    actors.push({ name, label: name });
+    ai.set(name, u);
+    return u;
+  };
+  const events = []; // {kind: 'msg'|'note'|'frame-open'|'frame-close', ...}
+  const frames2 = [];
+  let autonumber = false, auto = 0;
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    const part = /^(participant|actor)\s+(\S+)(?:\s+as\s+(.+))?$/.exec(line);
+    if (part) {
+      if (ai.has(part[2])) actors[ai.get(part[2])].label = part[3] || actors[ai.get(part[2])].label;
+      else { actorOf(part[2]); actors[actors.length - 1].label = (part[3] || part[2]).trim(); }
+      continue;
+    }
+    if (line === 'autonumber') { autonumber = true; continue; }
+    if (/^activate\s+\S+$/.test(line) || /^deactivate\s+\S+$/.test(line)) continue;
+    const note = /^Note\s+(left of|right of|over)\s+([\w\s]+?)\s*:\s*(.+)$/.exec(line);
+    if (note) {
+      const who = note[2].split(',').map(s => s.trim()).filter(Boolean);
+      for (const wn of who) if (!ai.has(wn)) actorOf(wn);
+      events.push({ kind: 'note', side: note[1], who, text: diagStripBr(note[3]) });
+      continue;
+    }
+    if (/^(rect|loop|alt|opt|par|critical|break)\b/.test(line)) {
+      events.push({ kind: 'open', title: line.replace(/^(rect|loop|alt|opt|par|critical|break)\s*/, '').trim() || line.split(/\s+/)[0] });
+      continue;
+    }
+    if (/^(else|and|option)\b/.test(line)) { events.push({ kind: 'section', title: line }); continue; }
+    if (line === 'end' || line === '}') { events.push({ kind: 'close' }); continue; }
+    if (line === 'deactivate') continue;
+    const msg = /^([\w$.-]+)\s*(<<->>|-?->>?|-->|-x|-\))\s*([+-]?)([\w$.-]+)([+-]?)\s*:\s*(.*)$/.exec(line);
+    if (msg) {
+      if (!ai.has(msg[1])) actorOf(msg[1]);
+      if (!ai.has(msg[4])) actorOf(msg[4]);
+      const op = msg[2];
+      const kind = op === '-x' ? 'cross' : op === '-)' ? 'arrow' : op === '-->' || op === '-->>' ? 'dashed' : 'solid';
+      const openArrow = op === '-)' || op === '->' || op === '-->';
+      events.push({ kind: 'msg', from: ai.get(msg[1]), to: ai.get(msg[4]),
+        text: diagStripBr(msg[6].trim()), style: kind, openArrow,
+        act: [msg[3] === '+', msg[5] === '+'], num: autonumber ? ++auto : null });
+      continue;
+    }
+    // ZenUML: A->B: text без пробелов
+    const z = /^([\w$.-]+)->>?([\w$.-]+)\s*:\s*(.*)$/.exec(line);
+    if (z) {
+      if (!ai.has(z[1])) actorOf(z[1]);
+      if (!ai.has(z[2])) actorOf(z[2]);
+      events.push({ kind: 'msg', from: ai.get(z[1]), to: ai.get(z[2]), text: diagStripBr(z[3].trim()), style: 'solid', openArrow: true, act: [false, false], num: autonumber ? ++auto : null });
+      continue;
+    }
+    return null; // непонятная строка — исходник
+  }
+  if (!actors.length) return null;
+  // --- раскладка ---
+  const scene = new DiagScene();
+  const colW = actors.map(a => Math.max(4, diagWidest(diagWrap(a.label, DIAG_LABEL_WRAP)) + 2));
+  const colX = [];
+  let x = 1;
+  for (const w of colW) { colX.push(x + w / 2); x += w + 4; }
+  const colCenter = u => colX[u];
+  const colLeft = u => colX[u] - colW[u] / 2;
+  scene.w = Math.max(1, x - 2);
+  // глубина активаций по +/-
+  const depth = new Array(actors.length).fill(0);
+  const actRows = []; // [actor, fromRow, toRow] — заполняется вторым проходом
+  const openStack = [];
+  let y = 3;
+  const rows = [];
+  for (const ev of events) {
+    if (ev.kind === 'msg') {
+      if (ev.act[0]) { depth[ev.from]++; actRows.push([ev.from, y]); }
+      rows.push({ y, ev });
+      if (ev.act[1]) { depth[ev.to]++; actRows.push([ev.to, y, true]); }
+      const lines = diagWrap(ev.text, 24);
+      y += Math.max(2, lines.length + 1);
+      // закрывающая активация рисуется на этой же строке
+      if (ev.act[1] === false) {} // no-op
+    } else if (ev.kind === 'note') {
+      const lines = diagWrap(ev.text, 24);
+      rows.push({ y, ev, lines });
+      y += lines.length + 2;
+    } else if (ev.kind === 'open') {
+      openStack.push({ y0: y - 1, title: ev.title });
+      y += 1;
+    } else if (ev.kind === 'section') {
+      rows.push({ y, ev, lines: diagWrap(ev.title, 24) });
+      y += 2;
+    } else if (ev.kind === 'close') {
+      const f = openStack.pop();
+      if (f) { f.y1 = y; frames2.push(f); }
+      y += 1;
+    }
+  }
+  // незакрытые рамки закрываются в конец
+  while (openStack.length) { const f = openStack.pop(); f.y1 = y; frames2.push(f); }
+  // активации: пары +/−
+  const acts = [];
+  const pend = new Map();
+  for (const r of actRows) {
+    if (r.length === 2) {
+      if (!pend.has(r[0])) pend.set(r[0], []);
+      pend.get(r[0]).push(r[1]);
+    } else {
+      const arr = pend.get(r[0]);
+      if (arr && arr.length) acts.push([r[0], arr.pop(), r[1]]);
+    }
+  }
+  scene.h = y + 1;
+  const dim = { dim: true };
+  // рамки
+  for (const f of frames2) {
+    scene.rect(0.5, f.y0, scene.w - 1, f.y1 - f.y0, 0.3, true);
+    if (f.title) scene.text(2, f.y0 + 1, f.title, { anchor: 'start', dim: true });
+  }
+  // строки сообщений и заметки
+  for (const r of rows) {
+    if (r.ev.kind === 'msg') {
+      const ev = r.ev;
+      const x1 = colCenter(ev.from), x2 = colCenter(ev.to);
+      const lines = diagWrap(ev.text, 24);
+      for (let li = 0; li < lines.length; li++) scene.text((x1 + x2) / 2, r.y - lines.length + li, (ev.num ? ev.num + '. ' : '') + lines[li]);
+      const heads = ev.style === 'cross' ? [false, false] : [false, !(ev.openArrow)];
+      if (ev.style === 'cross') {
+        scene.line(x1, r.y, x2 - Math.sign(x2 - x1) * 0.4, r.y, 1, false);
+        // крест у получателя
+        const cx = x2 - Math.sign(x2 - x1) * 0.5;
+        scene.line(cx - 0.3, r.y - 0.3, cx + 0.3, r.y + 0.3, 1);
+        scene.line(cx - 0.3, r.y + 0.3, cx + 0.3, r.y - 0.3, 1);
+      } else {
+        scene.line(x1, r.y, x2, r.y, ev.style === 'dashed' ? 1 : 1, ev.style === 'dashed');
+        if (heads[1]) scene.arrowTips([[x2, r.y], [x1, r.y]], [false, true]);
+        else if (ev.openArrow) {
+          // открытый наконечник — две линии под углом
+          const s = Math.sign(x2 - x1) || 1;
+          scene.line(x2 - s * 0.55, r.y - 0.3, x2, r.y, 1);
+          scene.line(x2 - s * 0.55, r.y + 0.3, x2, r.y, 1);
+        }
+      }
+    } else if (r.ev.kind === 'note') {
+      const w = diagWidest(r.lines) + 2;
+      let nx;
+      if (r.ev.side === 'left of') nx = colLeft(r.ev.who[0]) - w - 1;
+      else if (r.ev.side === 'right of') nx = colLeft(r.ev.who[0]) + colW[r.ev.who[0]] + 1;
+      else {
+        const us = r.ev.who.map(n => ai.get(n)).filter(v => v !== undefined);
+        const l = Math.min(...us.map(u => colLeft(u)));
+        const rr = Math.max(...us.map(u => colLeft(u) + colW[u]));
+        nx = (l + rr) / 2 - w / 2;
+      }
+      scene.rect(nx, r.y - 1, w, r.lines.length + 1, 0.2);
+      for (let li = 0; li < r.lines.length; li++) scene.text(nx + w / 2, r.y + li - 0.5 + 0.5, r.lines[li], dim);
+    } else if (r.ev.kind === 'section') {
+      for (let li = 0; li < r.lines.length; li++) scene.text(2, r.y + li, r.lines[li], { anchor: 'start', bold: true });
+    }
+  }
+  // activations: полосы на линиях жизни
+  for (const [u, y0, y1] of acts) {
+    scene.rect(colCenter(u) - 0.5, y0 - 1, 1, (y1 || y0 + 1) - y0 + 1, 0.15);
+  }
+  // линии жизни и шапки участников
+  const bottom = scene.h - 1;
+  for (let u = 0; u < actors.length; u++) {
+    scene.line(colCenter(u), 2, colCenter(u), bottom - 0.5, 1, true);
+    const lines = diagWrap(actors[u].label, DIAG_LABEL_WRAP);
+    const bw = Math.max(4, diagWidest(lines) + 2);
+    scene.rect(colCenter(u) - bw / 2, 0.5, bw, 2, 0.3);
+    for (let li = 0; li < lines.length; li++) scene.text(colCenter(u), 1 + li, lines[li]);
+    scene.rect(colCenter(u) - bw / 2, bottom - 1, bw, 2, 0.3);
+    for (let li = 0; li < lines.length; li++) scene.text(colCenter(u), bottom + li, lines[li]);
+  }
+  scene.h = bottom + 2.5;
+  return { scene };
+}
+
+/* --- mindmap: дерево списком, как вывод tree --- */
+function diagParseMindmap(src){
+  const lines = src.split('\n').map(l => l.replace(/\t/g, '  '));
+  let rootDepth = null;
+  const nodes = []; // {depth, label, shape}
+  for (const raw of lines) {
+    if (!raw.trim() || /^%%/.test(raw.trim())) continue;
+    if (/^(mindmap)$/.test(raw.trim())) continue;
+    const indent = raw.match(/^ */)[0].length;
+    if (rootDepth === null) rootDepth = indent;
+    const depth = Math.floor((indent - rootDepth) / 2);
+    if (indent < rootDepth) return null;
+    let body = raw.trim();
+    let shape = 'rect', label = body;
+    const m = /^((?:\)\)|\)|\()|(\[|\{))?/.exec(body);
+    const shapes = [
+      [/^\(\((.*)\)\)$/, 'circle'], [/^\)\)(.*)\(\($/, 'bang'], [/^\)\((.*)\($/, 'cloud'],
+      [/^\{\{(.*)\}\}$/, 'hexagon'], [/^\((.*)\)$/, 'rounded'], [/^\[(.*)\]$/, 'rect'], [/^\{(.*)\}$/, 'decision'],
+    ];
+    for (const [re, sh] of shapes) {
+      const mm = re.exec(body);
+      if (mm) { shape = sh; label = mm[1]; break; }
+    }
+    label = diagStripBr(label.trim());
+    if (!label) return null;
+    if (nodes.length >= DIAG_MAX_NODES) return null;
+    nodes.push({ depth, label, shape });
+  }
+  if (!nodes.length || nodes[0].depth !== 0) return null;
+  const scene = new DiagScene();
+  const rowH = 2;
+  // x-позиции уровней: ширины родителей + 4
+  const maxDepth = Math.max(...nodes.map(nd => nd.depth));
+  const levelX = [];
+  let lx = 1;
+  for (let d = 0; d <= maxDepth; d++) {
+    levelX.push(lx);
+    const widest = Math.max(6, ...nodes.filter(nd => nd.depth === d).map(nd => diagWidest(diagWrap(nd.label, DIAG_LABEL_WRAP))));
+    lx += widest + 4;
+  }
+  scene.w = lx;
+  scene.h = nodes.length * rowH + 1;
+  const yOf = i => 1 + i * rowH + 0.5;
+  // родители по стеку глубин
+  const parentOf = [];
+  const stack = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const nd = nodes[i];
+    while (stack.length && stack[stack.length - 1].depth >= nd.depth) stack.pop();
+    parentOf.push(stack.length ? stack[stack.length - 1].i : -1);
+    stack.push({ depth: nd.depth, i });
+  }
+  // направляющие дерева: elbow от родителя к ребёнку
+  const guides = []; // [xParent, yParent, xChild, yChild]
+  for (let i = 0; i < nodes.length; i++) {
+    const p = parentOf[i];
+    if (p === -1) continue;
+    guides.push([levelX[nodes[p].depth] + 1, yOf(p), levelX[nodes[i].depth] + 0.5, yOf(i)]);
+  }
+  for (const [x1, y1, x2, y2] of guides) {
+    if (Math.abs(y1 - y2) < 0.6) { scene.line(x1, y1, x2, y2, 1, true); continue; }
+    scene.curve([[x1, y1], [x2 - 0.7, y1], [x2 - 0.7, y2], [x2, y2]], 0.5, 1, true);
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    const nd = nodes[i];
+    const lines = diagWrap(nd.label, DIAG_LABEL_WRAP);
+    const w = diagWidest(lines) + 2;
+    const h = lines.length + 0.6;
+    const x = levelX[nd.depth];
+    const y = yOf(i) - 0.5;
+    const sh = nd.shape === 'circle' ? 'oval' : nd.shape === 'decision' ? 'hex'
+      : nd.shape === 'bang' ? 'subroutine' : nd.shape === 'cloud' ? 'cloud' : nd.shape === 'rounded' ? 'stadium' : 'rect';
+    if (sh === 'oval') scene.oval(x + w / 2, y + h / 2, w / 2, h / 2);
+    else if (sh === 'hex') scene.poly([[x + 1.2, y], [x + w - 1.2, y], [x + w, y + h / 2], [x + w - 1.2, y + h], [x + 1.2, y + h], [x, y + h / 2]]);
+    else if (sh === 'subroutine') { scene.rect(x, y, w, h, 0.2); scene.rect(x + 0.5, y, w - 1, h, 0.2); }
+    else if (sh === 'cloud') scene.oval(x + w / 2, y + h / 2, w / 2, h / 2);
+    else scene.rect(x, y, w, h, nd.shape === 'rounded' || nd.shape === 'stadium' ? h / 2 : 0.2);
+    for (let li = 0; li < lines.length; li++) scene.text(x + w / 2, y + 0.5 + li + 0.5 - 0.5, lines[li]);
+  }
+  return { scene };
+}
+
+/* --- gitGraph --- */
+function diagParseGitgraph(src){
+  const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+  if (!/^gitGraph/.test(lines[0] || '')) return null;
+  const commits = []; // {lane, x, id, tag, kind: 'commit'|'merge'|'start'}
+  let lane = 0, laneCount = 1, x = 0;
+  const branchIds = new Map(); // ветка → её последний x (для merge-дуги)
+  let curBranch = 'main';
+  branchIds.set('main', { lane: 0, x: -1 });
+  const laneY = l => 1 + l * 3;
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    let m;
+    if ((m = /^branch\s+([\w-]+)$/.exec(line))) {
+      if (branchIds.has(m[1])) return null;
+      laneCount++;
+      if (laneCount > 8) return null;
+      branchIds.set(m[1], { lane: laneCount - 1, x: -1 });
+      continue;
+    }
+    if ((m = /^checkout\s+([\w-]+$)/.exec(line)) || (m = /^switch\s+([\w-]+$)/.exec(line))) {
+      if (!branchIds.has(m[1])) return null;
+      curBranch = m[1];
+      continue;
+    }
+    if ((m = /^merge\s+([\w-]+)(?:\s+.*)?$/.exec(line))) {
+      const b = branchIds.get(m[1]);
+      if (!b || b.x < 0) return null;
+      x += 4;
+      commits.push({ lane: branchIds.get(curBranch).lane, x, id: null, tag: null, kind: 'merge', fromLane: b.lane, fromX: b.x });
+      branchIds.get(curBranch).x = x;
+      continue;
+    }
+    if ((m = /^commit(?:\s+(.*))?$/.exec(line))) {
+      const opts = m[1] || '';
+      let id = null, tag = null, type = null;
+      const idm = /(?:^|\s)id:\s*(?:"([^"]*)"|(\S+))/.exec(opts);
+      if (idm) id = idm[1] || idm[2];
+      const tagm = /(?:^|\s)tag:\s*(?:"([^"]*)"|(\S+))/.exec(opts);
+      if (tagm) tag = tagm[1] || tagm[2];
+      const tm = /(?:^|\s)type:\s*(\w+)/.exec(opts);
+      if (tm) type = tm[1];
+      if (type === 'REVERSE' || type === 'HIGHLIGHT') return null; // честно: исходник
+      const b = branchIds.get(curBranch);
+      x += 4;
+      commits.push({ lane: b.lane, x, id, tag, kind: 'commit' });
+      b.x = x;
+      continue;
+    }
+    return null;
+  }
+  if (!commits.length) return null;
+  const scene = new DiagScene();
+  scene.w = x + 4;
+  scene.h = laneCount * 3 + 2;
+  // линии-полосы веток
+  for (let l = 0; l < laneCount; l++) {
+    const xs = commits.filter(c => c.lane === l).map(c => c.x);
+    if (!xs.length) continue;
+    scene.line(Math.min(...xs) - 2, laneY(l), Math.max(...xs) + 2, laneY(l), 1, l !== 0);
+  }
+  for (const c of commits) {
+    const y = laneY(c.lane);
+    if (c.kind === 'merge') {
+      // дуга из ветки-источника в точку слияния
+      const fy = laneY(c.fromLane);
+      scene.curve([[c.fromX + 2, fy], [c.x - 2, fy], [c.x, y]], DIAG_BEND, 1, true);
+    }
+    scene.oval(c.x, y, 0.55, 0.55);
+    if (c.kind === 'merge') scene.oval(c.x, y, 0.3, 0.3);
+    if (c.id) scene.text(c.x, y - 1.2, c.id, { dim: true });
+    if (c.tag) scene.text(c.x, y + 1.3, c.tag, { dim: true });
+  }
+  return { scene };
+}
+
+/* --- pie --- */
+function diagParsePie(src){
+  const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+  if (!/^pie\b/.test(lines[0] || '')) return null;
+  let title = '';
+  const slices = [];
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    if (/^(showData|showLegend)$/.test(line)) continue;
+    const t = /^title\s+(.+)$/.exec(line);
+    if (t) { title = t[1]; continue; }
+    const acc = /^"((?:[^"\\]|\\.)*)"\s*:\s*([0-9.]+(?:\s*:\s*[0-9.]+)?)\s*$/.exec(line) ||
+      /^'([^']*)'\s*:\s*([0-9.]+)\s*$/.exec(line);
+    if (acc) {
+      const v = parseFloat(acc[2]);
+      if (!(v > 0)) return null;
+      slices.push({ label: acc[1], value: v });
+      continue;
+    }
+    return null;
+  }
+  if (!slices.length) return null;
+  const scene = new DiagScene();
+  const total = slices.reduce((a, s) => a + s.value, 0);
+  const titleLines = title ? diagWrap(title, DIAG_TITLE_WRAP) : [];
+  let y = 1;
+  for (const t of titleLines) { scene.text(14, y, t, { bold: true }); y++; }
+  const maxV = Math.max(...slices.map(s => s.value));
+  const barW = 24;
+  y += 1;
+  for (const s of slices) {
+    const label = s.label;
+    const pct = Math.round(s.value / total * 1000) / 10;
+    scene.text(0.5, y, label.slice(0, 28), { anchor: 'start' });
+    const bx = Math.min(label.length, 28) + 2;
+    const bw = Math.max(2, s.value / maxV * barW);
+    scene.rect(bx, y - 0.7, bw, 1.4, 0.2, false, true);
+    scene.text(bx + bw + 1, y, pct + '% · ' + s.value, { anchor: 'start', dim: true });
+    y += 2;
+  }
+  scene.w = Math.max(diagWidest(slices.map(s => s.label)) + 2 + barW + 12, 24);
+  scene.h = y;
+  return { scene };
+}
+function sceneWidest(slices){ return Math.max(10, ...slices.map(s => Math.min(s.label.length, 28))); }
+
+/* --- timeline --- */
+function diagParseTimeline(src){
+  const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+  if (!/^timeline\b/.test(lines[0] || '')) return null;
+  let title = '';
+  const groups = []; // {section, periods: [{text, events: []}]}
+  let section = '';
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    const t = /^title\s+(.+)$/.exec(line);
+    if (t) { title = t[1]; continue; }
+    const sec = /^section\s+(.+)$/.exec(line);
+    if (sec) { section = sec[1]; continue; }
+    if (/^(TD|LR)\s*:?\s*$/.test(line)) continue;
+    // период: события через « : »
+    const parts = line.split(/\s+:\s+/);
+    if (!parts[0]) return null;
+    const g = groups.length && groups[groups.length - 1].section === section ? groups[groups.length - 1] : null;
+    const target = g || (groups.push({ section, periods: [] }), groups[groups.length - 1]);
+    target.periods.push({ text: diagStripBr(parts[0]), events: parts.slice(1).map(s => diagStripBr(s)) });
+  }
+  if (!groups.length) return null;
+  const scene = new DiagScene();
+  const titleLines = title ? diagWrap(title, DIAG_TITLE_WRAP) : [];
+  let y = 1;
+  for (const t of titleLines) scene.text(10, y++, t, { bold: true });
+  const axisX = 12;
+  scene.w = Math.max(30, axisX + 30);
+  y += 0.5;
+  const axisTop = y;
+  for (const g of groups) {
+    if (g.section) { scene.text(2, y, g.section, { anchor: 'start', bold: true }); y += 2; }
+    for (const p of g.periods) {
+      const lines = diagWrap(p.text, 16);
+      const evLines = p.events.map(e => diagWrap(e, 40));
+      const h = Math.max(lines.length, evLines.reduce((a, l) => a + l.length, 0)) + 1;
+      // точка на оси и подпись периода слева
+      scene.oval(axisX, y + lines.length / 2 - 0.5, 0.3, 0.3);
+      for (let li = 0; li < lines.length; li++) scene.text(axisX - 1.5, y + li, lines[lines.length - 1 - li], { anchor: 'end', bold: true });
+      let ey = y;
+      for (const ev of evLines) for (const l of ev) { scene.text(axisX + 2, ey, l, { anchor: 'start' }); ey++; }
+      // отрезок оси
+      y = Math.max(y + lines.length + 1, ey) + 0.5;
+    }
+  }
+  scene.line(axisX, axisTop - 0.5, axisX, y, 1);
+  scene.h = y + 1;
+  return { scene };
+}
+
+/* --- journey --- */
+function diagParseJourney(src){
+  const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+  if (!/^journey\b/.test(lines[0] || '')) return null;
+  let title = '';
+  const sections = [];
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    const t = /^title\s+(.+)$/.exec(line);
+    if (t) { title = t[1]; continue; }
+    const sec = /^section\s+(.+)$/.exec(line);
+    if (sec) { sections.push({ name: sec[1], tasks: [] }); continue; }
+    const task = /^(.+?)\s*:\s*([0-9]+)\s*:\s*(.*)$/.exec(line);
+    if (task) {
+      if (!sections.length) sections.push({ name: '', tasks: [] });
+      sections[sections.length - 1].tasks.push({
+        text: diagStripBr(task[1]), score: Math.max(0, Math.min(5, parseInt(task[2], 10) || 0)),
+        actors: task[3].split(',').map(s => s.trim()).filter(Boolean),
+      });
+      continue;
+    }
+    return null;
+  }
+  if (!sections.length) return null;
+  const scene = new DiagScene();
+  const titleLines = title ? diagWrap(title, DIAG_TITLE_WRAP) : [];
+  let y = 1;
+  for (const t of titleLines) scene.text(16, y++, t, { bold: true });
+  y += 0.5;
+  scene.w = Math.max(34, ...sections.flatMap(s => s.tasks.map(t => t.text.length + 16)));
+  for (const sec of sections) {
+    if (sec.name) { scene.text(1, y, sec.name, { anchor: 'start', bold: true }); y += 2; }
+    for (const task of sec.tasks) {
+      scene.text(3, y, task.text, { anchor: 'start' });
+      let dots = '';
+      for (let d = 0; d < 5; d++) dots += d < task.score ? '\u25CF' : '\u25CB';
+      scene.text(3 + Math.min(task.text.length, 40) + 2, y, dots, { anchor: 'start', dim: true });
+      if (task.actors.length) scene.text(3 + Math.min(task.text.length, 40) + 10, y, '(' + task.actors.join(', ') + ')', { anchor: 'start', dim: true });
+      y += 2;
+    }
+    y += 0.5;
+  }
+  scene.h = y;
+  return { scene };
+}
+
+/* --- gantt: полосы задач на шкале времени (свой календарь) --- */
+function diagDaysFromISO(s){
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000;
+}
+function diagISOFromDays(d){
+  const dt = new Date(d * 86400000);
+  return dt.toISOString().slice(0, 10);
+}
+function diagParseGantt(src){
+  const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+  if (!/^gantt\b/.test(lines[0] || '')) return null;
+  let title = '';
+  const sections = [];
+  const tasks = []; // {name, start(days), len(days), done, crit, milestone, id}
+  const byId = new Map();
+  const day0 = diagDaysFromISO(new Date().toISOString().slice(0, 10)); // база для «N» без дат
+  let startBase = null;
+  let prevEnd = null;
+  for (let k = 1; k < lines.length; k++) {
+    const line = lines[k];
+    let m;
+    if ((m = /^title\s+(.+)$/.exec(line))) { title = m[1]; continue; }
+    if (/^dateFormat\s+\S+$/.test(line) || /^axisFormat\s+\S+$/.test(line) || /^todayMarker\s+.*$/.test(line) || /^excludes\s+.*$/.test(line)) continue;
+    if ((m = /^section\s+(.+)$/.exec(line))) { sections.push(m[1]); continue; }
+    if (sections.length === 0) sections.push('');
+    const task = /^(.+?)\s*:\s*(.*)$/.exec(line);
+    if (!task) return null;
+    const name = task[1];
+    const opts = task[2].split(',').map(s => s.trim()).filter(Boolean);
+    let done = false, crit = false, milestone = false, id = null, after = null, start = null, len = null;
+    let active = true;
+    for (const o of opts) {
+      if (o === 'done') { done = true; continue; }
+      if (o === 'active') { active = true; continue; }
+      if (o === 'crit') { crit = true; continue; }
+      if (o === 'milestone') { milestone = true; continue; }
+      if (o === 'after') { after = 'prev'; continue; }
+      if ((mm = /^after\s+(.+)$/.exec(o))) { after = mm[1]; continue; }
+      if (/^\d+(\.\d+)?[dw]$/i.test(o)) { const d = parseFloat(o) * (o.toLowerCase().endsWith('w') ? 7 : 1); len = Math.max(1, Math.round(d)); continue; }
+      if (diagDaysFromISO(o) !== null) { start = diagDaysFromISO(o); continue; }
+      if (/^[A-Za-z0-9_-]+$/.test(o) && !id) { id = o; continue; }
+      return null;
+    }
+    var mm;
+    if (milestone) len = 1;
+    if (start === null) {
+      if (after) {
+        const ids = (after === 'prev' ? [] : after.split(/[\s,]+/)).filter(Boolean);
+        let base;
+        if (ids.length) {
+          base = -Infinity;
+          for (const tid of ids) {
+            const t2 = byId.get(tid);
+            if (!t2) return null;
+            base = Math.max(base, t2.start + t2.len);
+          }
+        } else base = prevEnd !== null ? prevEnd : (startBase !== null ? startBase : day0);
+        start = base;
+      } else if (startBase !== null) start = startBase;
+      else start = prevEnd !== null ? prevEnd : day0;
+    }
+    if (len === null) len = 1;
+    if (startBase === null) startBase = start;
+    prevEnd = start + len;
+    if (id) byId.set(id, { start, len });
+    tasks.push({ name, start, len, done, crit, milestone, section: sections[sections.length - 1] });
+  }
+  if (!tasks.length) return null;
+  const minStart = Math.min(...tasks.map(t => t.start));
+  const maxEnd = Math.max(...tasks.map(t => t.start + t.len));
+  const span = maxEnd - minStart;
+  const axisW = Math.max(20, Math.min(100, span * 2));
+  const scale = axisW / Math.max(1, span);
+  const scene = new DiagScene();
+  const titleLines = title ? diagWrap(title, DIAG_TITLE_WRAP) : [];
+  let y = 1;
+  for (const t of titleLines) scene.text(axisW / 2, y++, t, { bold: true });
+  // шкала: подписи дат каждые ~две недели
+  const tickStep = Math.max(1, Math.round(span / Math.max(3, Math.floor(axisW / 14))));
+  const tickY = y + 0.5;
+  for (let d = minStart; d <= maxEnd; d += tickStep) {
+    const tx = (d - minStart) * scale;
+    scene.line(tx, tickY + 0.5, tx, scene.hHint || tickY + 1, 1);
+    scene.text(tx, tickY, diagISOFromDays(d).slice(5), { dim: true });
+  }
+  scene.line(0, tickY + 1, axisW, tickY + 1, 1);
+  y = tickY + 2.5;
+  let lastSection = null;
+  for (const t of tasks) {
+    if (t.section !== lastSection) { scene.text(1, y, t.section, { anchor: 'start', bold: true }); y += 2; lastSection = t.section; }
+    const x0 = (t.start - minStart) * scale;
+    if (t.milestone) {
+      scene.fillPoly([[x0, y - 0.8], [x0 + 0.8, y], [x0, y + 0.8], [x0 - 0.8, y]]);
+    } else {
+      const w = Math.max(1, t.len * scale);
+      scene.rect(x0, y - 0.7, w, 1.4, 0.15, false, true);
+      if (t.done) scene.line(x0, y - 0.7, x0 + w, y + 0.7, 1);
+    }
+    scene.text(x0 + 1, y + 1.4, t.name, { anchor: 'start', dim: true });
+    y += 3;
+  }
+  scene.w = axisW + 10;
+  scene.h = y;
+  return { scene };
+}
+
+/* --- info --- */
+function diagParseInfo(src){
+  const lines = src.split('\n').map(l => l.trim());
+  const start = lines.findIndex(l => /^info(\s+.*)?$/.test(l));
+  if (start === -1 || !lines.some(l => l === 'showInfo')) return null;
+  const body = [];
+  for (let k = start + 1; k < lines.length; k++) {
+    if (lines[k] === 'showInfo') break;
+    if (lines[k]) body.push(lines[k]);
+  }
+  const textLines = diagWrap(body.join(' '), 36);
+  const w = Math.max(12, diagWidest(textLines) + 4);
+  const scene = new DiagScene();
+  scene.w = w;
+  scene.h = textLines.length + 2;
+  scene.rect(0.5, 0.5, w - 1, scene.h - 1, 0.3);
+  for (let li = 0; li < textLines.length; li++) scene.text(w / 2, 1.5 + li, textLines[li]);
+  return { scene };
+}
+
+
+/* ===== Диаграммы: диспетчер типов и кэш ===== */
+// Первый ключевое слово решает тип; разбор не удался — null, исходник.
+// Результат кэшируется: перерисовка по кэшу дешевле повторного разбора.
+function diagramScene(src){
+  const key = src;
+  if (!diagramScene.cache) diagramScene.cache = new Map();
+  if (diagramScene.cache.has(key)) return diagramScene.cache.get(key);
+  let res = null;
+  try {
+    for (const raw of src.split('\n')) {
+      const line = raw.trim();
+      if (!line || line.startsWith('%%')) continue;
+      const w = line.split(/\s+/)[0].toLowerCase();
+      if (w === 'flowchart' || w === 'graph') { const f = diagParseFlow(src); res = f && diagLayout(f, f.dir); }
+      else if (w === 'statediagram-v2' || w === 'statediagram') { const f = diagParseState(src); res = f && diagLayout(f, 'tb'); }
+      else if (w === 'erdiagram') { const f = diagParseER(src); res = f && diagLayout(f, 'lr'); }
+      else if (w === 'classdiagram-v2' || w === 'classdiagram') { const f = diagParseClass(src); res = f && diagLayout(f, 'tb'); }
+      else if (w === 'sequencediagram' || w === 'zenuml') res = diagParseSeq(src);
+      else if (w === 'mindmap') res = diagParseMindmap(src);
+      else if (w === 'gitgraph') res = diagParseGitgraph(src);
+      else if (w === 'pie') res = diagParsePie(src);
+      else if (w === 'timeline') res = diagParseTimeline(src);
+      else if (w === 'journey') res = diagParseJourney(src);
+      else if (w === 'gantt') res = diagParseGantt(src);
+      else if (w === 'info') res = diagParseInfo(src);
+      else res = null; // первый же непонятный блок — исходник
+      break;
+    }
+  } catch (e) { res = null; }
+  if (res && res.scene && res.scene.w * res.scene.h > 60000) res = null; // патология — исходник
+  if (diagramScene.cache.size > 100) diagramScene.cache.delete(diagramScene.cache.keys().next().value);
+  diagramScene.cache.set(key, res);
+  return res;
+}
+// ширина клетки в px по размеру шрифта превью
+function diagCellU(fs){
+  if (!diagCellU.map) diagCellU.map = new Map();
+  if (diagCellU.map.has(fs)) return diagCellU.map.get(fs);
+  let u = fs * 0.62;
+  try {
+    if (!diagCellU.ctx) diagCellU.ctx = document.createElement('canvas').getContext('2d');
+    if (diagCellU.ctx) {
+      diagCellU.ctx.font = DIAG_CANVAS_UNIT_FONT * fs + 'px ' + DIAG_FONT_FAMILY;
+      const wM = diagCellU.ctx.measureText('M').width;
+      if (wM > 0) u = Math.max(6, wM);
+    }
+  } catch (e) { /* jsdom/без canvas — оценка по размеру шрифта */ }
+  if (diagCellU.map.size > 30) diagCellU.map.clear();
+  diagCellU.map.set(fs, u);
+  return u;
+}
+function diagramPlaceholder(src){
+  if (!diagramScene(src)) return null; // не смогли — вызывающий оставит код
+  return '<MD-DIAGRAM data-src="' + encAttr(encodeURIComponent(src)) + '"></MD-DIAGRAM>';
+}
+
 /* ===== Санитайзер: whitelist-обход DOM ===== */
 const SAFE_TAGS = new Set(['A','IMG','P','BR','HR','H1','H2','H3','H4','H5','H6',
   'STRONG','EM','B','I','DEL','S','CODE','PRE','BLOCKQUOTE','UL','OL','LI',
-  'TABLE','THEAD','TBODY','TR','TH','TD','SPAN','MD-MATH']);
+  'TABLE','THEAD','TBODY','TR','TH','TD','SPAN','MD-MATH','MD-DIAGRAM']);
 const SAFE_ATTRS = {
   A: ['href','title','rel','target'],
   IMG: ['src','alt','title','loading'],
@@ -2705,6 +4379,7 @@ const SAFE_ATTRS = {
   CODE: ['class'], // только language-* от info-строки забора, см. проверку ниже
   SPAN: ['class'], // только токены подсветки кода, см. проверку ниже
   'MD-MATH': ['data-src','data-display'], // плейсхолдер формулы: источник в data-src
+  'MD-DIAGRAM': ['data-src'], // плейсхолдер диаграммы: исходник mermaid в data-src
 };
 // Та же проверка схемы, что и в safeHref (белый список схем), чтобы два
 // эшелона фильтрации не расходились
@@ -2744,10 +4419,10 @@ function sanitizeHTMLSafe(html){
       const cls = node.getAttribute('class') || '';
       if (cls && !TOK_CLASS_RE.test(cls)) node.removeAttribute('class');
     }
-    if (name === 'MD-MATH') {
+    if (name === 'MD-MATH' || name === 'MD-DIAGRAM') {
       const src = node.getAttribute('data-src') || '';
       if (!MATH_SRC_RE.test(src)) node.removeAttribute('data-src');
-      if (node.getAttribute('data-display') !== '1') node.removeAttribute('data-display');
+      if (name === 'MD-MATH' && node.getAttribute('data-display') !== '1') node.removeAttribute('data-display');
     }
     const allowed = SAFE_ATTRS[name] || [];
     Array.from(node.attributes).forEach(a => {
@@ -2817,6 +4492,8 @@ const STYLE = [
 '.md-preview-content md-math > div { display:inline-block; max-width:100%; overflow-x:auto; }',
 '.md-preview-content .md-math-svg text { font-family:Georgia,"Times New Roman",serif; fill:currentColor; stroke:none; }',
 '.md-preview-content .md-math-svg line, .md-preview-content .md-math-svg path { stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; }',
+/* диаграммы: canvas по векторной сцене; не влезла — горизонтальная прокрутка */
+'.md-preview-content md-diagram { display:block; text-align:center; overflow-x:auto; padding:6px 0; scrollbar-width:thin; }',
 '.md-preview-content blockquote { border-inline-start:3px solid #cbd5e1; background:var(--md-surface); border-start-start-radius:0; border-end-start-radius:0; border-start-end-radius:8px; border-end-end-radius:8px; padding:8px 16px; color:var(--md-muted); margin:0 0 16px; }',
 '.md-preview-content table { border-collapse:collapse; margin:0 0 16px; }',
 '.md-preview-content th, .md-preview-content td { border:1px solid var(--md-border); padding:6px 13px; }',
@@ -2903,6 +4580,7 @@ class MdEditor {
     this.saveTimer = null;
     this.statusTimer = null;
     this.mathRender = opts.mathRender !== false; // формулы: рисунок или исходник
+    this.diagramRender = opts.diagramRender !== false; // диаграммы: рисунок или исходник
     // скролл-синк: метка программной прокрутки (гард от петли) и кэш якорей
     this._lockedScroll = null;
     this._lockedTop = 0;
@@ -2950,11 +4628,12 @@ class MdEditor {
     this.btnView = mkBtn('\uD83D\uDC41 Просмотр', 'Режим просмотра');
     this.btnDir = mkBtn('\u21C4 Направление', 'Направление текста: слева направо или справа налево');
     this.btnMath = mkBtn('\u2211 Формулы', 'Формулы LaTeX: рисовать или показывать исходник');
+    this.btnDiag = mkBtn('\u29C9 Диаграммы', 'Диаграммы mermaid: рисовать или показывать исходник');
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
     this.fileInput.accept = '.md,.markdown,.txt,text/markdown,text/plain';
     this.fileInput.hidden = true;
-    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.btnMath, this.fileInput);
+    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.btnMath, this.btnDiag, this.fileInput);
 
     // id для aria-атрибутов (уникальны даже при нескольких редакторах на странице)
     this._uid = 'md' + uid();
@@ -3025,6 +4704,7 @@ class MdEditor {
     this.btnView.addEventListener('click', () => this.toggleView());
     this.btnDir.addEventListener('click', () => this.toggleDir());
     this.btnMath.addEventListener('click', () => this.toggleMath());
+    this.btnDiag.addEventListener('click', () => this.toggleDiagrams());
     this.fab.addEventListener('click', () => this.toggleView());
     this.fabPreview.addEventListener('click', () => {
       const showPreview = this.root.classList.toggle('md-preview-mobile');
@@ -3144,12 +4824,29 @@ class MdEditor {
     this._anchorsCache = null;
     this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text, {
       srcLines: true,
-      hooks: this.mathRender ? { math: true } : null,
+      hooks: { math: this.mathRender, diagram: this.diagramRender },
     })));
     this._renderMath();
+    this._renderDiagrams();
     // Направление блоков предпросмотра не прописывается жёстко: они наследуют
     // направление документа от контейнера и следуют за кнопкой «Направление».
     // Разноязычные куски внутри строки расставляет двунаправленный алгоритм Unicode.
+  }
+  // Пост-проход: плейсхолдеры MD-DIAGRAM заменяются на canvas по сцене;
+  // клетка масштабируется по шрифту превью, цвет — цвет текста превью
+  _renderDiagrams(){
+    if (!this.diagramRender) return;
+    const fs = parseFloat(getComputedStyle(this.preview).fontSize) || 16;
+    const U = diagCellU(fs);
+    const color = getComputedStyle(this.preview).color || '#334155';
+    this.preview.querySelectorAll('MD-DIAGRAM').forEach(el => {
+      let src = '';
+      try { src = decodeURIComponent(el.getAttribute('data-src') || ''); } catch (e) { src = ''; }
+      const res = src ? diagramScene(src) : null;
+      if (!res) { el.remove(); return; }
+      const cv = diagRenderCanvas(res.scene, U, color);
+      el.replaceWith(cv);
+    });
   }
   // Пост-проход: плейсхолдеры MD-MATH заменяются на SVG-формулы. Размер
   // шрифта берётся из превью — формулы масштабируются вместе с текстом.
@@ -3510,6 +5207,16 @@ class MdEditor {
     this.btnMath.title = this.mathRender
       ? 'Формулы LaTeX: рисуются (переключить на исходник)'
       : 'Формулы LaTeX: исходник (переключить на рисунок)';
+    this.btnDiag.setAttribute('aria-pressed', this.diagramRender ? 'true' : 'false');
+    this.btnDiag.title = this.diagramRender
+      ? 'Диаграммы mermaid: рисуются (переключить на исходник)'
+      : 'Диаграммы mermaid: исходник (переключить на рисунок)';
+  }
+  toggleDiagrams(){
+    this.diagramRender = !this.diagramRender;
+    this._persist();
+    this.updatePreview();
+    return this;
   }
 
   /* --- персист --- */
@@ -3518,7 +5225,7 @@ class MdEditor {
     try {
       localStorage.setItem(this.storageKey, JSON.stringify({
         tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName, dir:t.dir === 'rtl' ? 'rtl' : 'ltr' })),
-        activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender
+        activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender, diagramRender: this.diagramRender
       }));
     } catch(e) {
       if (e.name === 'QuotaExceededError' || e.code === 22) {
@@ -3549,8 +5256,9 @@ class MdEditor {
           const aid = typeof d.activeId === 'string' ? d.activeId : null;
           this.activeId = tabs.some(t => t.id === aid) ? aid : tabs[0].id;
           this.viewMode = !!d.viewMode;
-          // старые сохранения без поля — формулы рисуются
+          // старые сохранения без поля — формулы и диаграммы рисуются
           if (typeof d.mathRender === 'boolean') this.mathRender = d.mathRender;
+          if (typeof d.diagramRender === 'boolean') this.diagramRender = d.diagramRender;
         }
       }
     } catch (e) { /* битые данные — остаёмся с дефолтом */ }
@@ -3626,7 +5334,7 @@ class MdEditorElement extends HTMLElement {
 if (global.customElements && !customElements.get('md-editor'))
   customElements.define('md-editor', MdEditorElement);
 
-const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, mathParse, mathLayoutBox, _setMathMeasurer: fn => { mathMeasurer = fn; }, _boot: boot };
+const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, mathParse, mathLayoutBox, diagramScene, diagLayout, diagParseFlow, diagParseState, diagParseER, diagParseClass, diagParseSeq, _setMathMeasurer: fn => { mathMeasurer = fn; }, _boot: boot };
 global.MdEditor = Object.assign(MdEditor, api, { mount });
 
 if (document.readyState === 'loading')
