@@ -512,7 +512,7 @@ async function main() {
     const pv = () => el.shadowRoot.querySelector('.md-preview-content');
     // data-md-line — служебная привязка блока к строке исходника (скролл-синк);
     // для проверок разметки она нормализуется, как target/rel в спеке
-    const html = () => pv().innerHTML.replace(/ data-md-line="\d+"/g, '');
+    const html = () => pv().innerHTML.replace(/ data-md-line="\d+"/g, '').replace(/<span class="md-tok-[a-z]+">/g, '').replace(/<\/span>/g, '');
     const has = re => re.test(html());
     ed.setValue('_курсив_ и __жирный__ и a_b_c и ***foo***');
     check('CM: _курсив_, __жирный__, a_b_c literal, ***foo***', has(/<em>курсив<\/em>/) &&
@@ -691,7 +691,7 @@ async function main() {
     const pv = () => el.shadowRoot.querySelector('.md-preview-content');
     // data-md-line — служебная привязка блока к строке исходника (скролл-синк);
     // для проверок разметки она нормализуется, как target/rel в спеке
-    const html = () => pv().innerHTML.replace(/ data-md-line="\d+"/g, '');
+    const html = () => pv().innerHTML.replace(/ data-md-line="\d+"/g, '').replace(/<span class="md-tok-[a-z]+">/g, '').replace(/<\/span>/g, '');
     const has = re => re.test(html());
     // блок кода с отступом не может прервать абзац
     ed.setValue('текст\n    с отступом\nпродолжение');
@@ -798,7 +798,10 @@ async function main() {
     const { el, ed } = mountFresh(w);
     const norm = h => h
       .replace(/ target="_blank" rel="noopener"/g, '')
-      .replace(/ loading="lazy"/g, '');
+      .replace(/ loading="lazy"/g, '')
+      // подсветка кода — презентационные span-ы поверх того же текста
+      .replace(/<span class="md-tok-[a-z]+">/g, '')
+      .replace(/<\/span>/g, '');
     let passed = 0, failed = [], tested = 0;
     const t0 = Date.now();
     for (const ex of spec) {
@@ -864,6 +867,53 @@ async function main() {
     el.classList.add('md-preview-mobile');
     check('синк: выключен на мобильной раскладке', ed._syncEnabled() === false);
     el.classList.remove('md-preview-mobile');
+  }
+
+  /* ===== 27. Подсветка кода ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const md = w.MdEditor.parseMarkdown;
+    // rust: ключевое слово, число, строчный комментарий
+    let html = md('```rust\nlet x = 42; // число\n```');
+    check('подсветка: rust kw/num/com', html.includes('<span class="md-tok-kw">let</span>') &&
+      html.includes('<span class="md-tok-num">42</span>') &&
+      html.includes('<span class="md-tok-com">// число</span>'));
+    // строки с экранированием — один прогон
+    html = md('```rust\nlet s = "a\\"b";\n```');
+    check('подсветка: строка с \\" не рвётся', html.includes('<span class="md-tok-str">&quot;a\\&quot;b&quot;</span>'));
+    // блочный комментарий тянется между строками; после закрытия — обычный разбор
+    html = md('```c\n/* начало\nконец */ x = 5\n```');
+    check('подсветка: блочный комментарий через строки', html.includes('<span class="md-tok-com">/* начало</span>\n<span class="md-tok-com">конец */</span> x = <span class="md-tok-num">5</span>'));
+    // python: одиночные кавычки; print — не ключевое слово
+    html = md("```python\nprint('hello')\n```");
+    check('подсветка: python строка', html.includes("<span class=\"md-tok-str\">'hello'</span>") && !html.includes('md-tok-kw'));
+    // json: только двойные кавычки, true/false/null — ключевые слова
+    html = md('```json\n{"a": "x", "b": true}\n```');
+    check('подсветка: json строки и true', html.includes('<span class="md-tok-str">&quot;x&quot;</span>') && html.includes('<span class="md-tok-kw">true</span>'));
+    html = md("```json\n{'одинарная': 1}\n```");
+    check('подсветка: json одинарная кавычка не строка', !html.includes('md-tok-str'));
+    // universal-режим: // и # комментарии, апостроф в слове — не кавычка
+    html = md("```foobar\nx = 1 # хвост\nIt's fine // тоже\n```");
+    check('подсветка: неизвестный язык — generic', html.includes('<span class="md-tok-com"># хвост</span>') &&
+      html.includes('<span class="md-tok-com">// тоже</span>') && !html.includes('md-tok-str'));
+    // без языка подсветки нет вовсе; math и mermaid — не код
+    check('подсветка: блок без языка чист', !md('```\nlet x = 1 // c\n```').includes('md-tok-'));
+    check('подсветка: math не подсвечивается', !md('```math\nx = 1\n```').includes('md-tok-'));
+    check('подсветка: mermaid не подсвечивается', !md('```mermaid\nflowchart TD\n```').includes('md-tok-'));
+    // ржавые lifetimes: 'a и 'static — не строки
+    html = md("```rust\nlet r: &'static str = 'x';\n```");
+    check('подсветка: lifetime не строка', html.includes('&amp;\'static') && html.includes("<span class=\"md-tok-str\">'x'</span>"));
+    // в компонентном превью спаны доживают санитайзер
+    ed.setValue('```rust\nlet x = 1;\n```');
+    const pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('подсветка: span токена в DOM превью', !!pv.querySelector('pre code span.md-tok-kw'));
+    // санитайзер: чужой span теряет class, токен сохраняет
+    const frag = w.MdEditor.sanitizeHTMLSafe('<code><span class="md-tok-kw">ok</span><span class="evil" onclick="x()">bad</span></code>');
+    const tmp = w.document.createElement('div');
+    tmp.appendChild(frag.cloneNode(true));
+    const spans = tmp.querySelectorAll('span');
+    check('санитайзер: токен-класс жив, чужой снят', spans[0].getAttribute('class') === 'md-tok-kw' && !spans[1].hasAttribute('class') && !spans[1].hasAttribute('onclick'));
   }
 
   /* ===== Итог ===== */

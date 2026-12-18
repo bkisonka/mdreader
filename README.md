@@ -126,6 +126,12 @@ ed.destroy();
 - **Linter:** highlights Markdown problems with safe auto-fixes: excess trailing whitespace,
   odd number of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed
   code fence, table rows with mismatched column counts (no autofix for the last one).
+- **Syntax highlighting:** code blocks with a recognized language get keywords, strings,
+  comments and numbers colored: rust, javascript/typescript, python, shell, go, c/c++, json;
+  an unrecognized info string falls back to a generic mode (`//` and `#` comments, quotes,
+  numbers). A block without a language is not highlighted at all — guessing the language
+  from the content means guessing wrong. The scanner is hand-written (a port of the md2ansi
+  highlighter): no dependencies, and the state of block comments carries across lines.
 - **Line breaks per CommonMark:** a newline inside a paragraph is a soft break (renders as
   a space, not a line split); a hard break is two trailing spaces or a backslash at the end
   of a line. The linter's autofix never touches exactly two trailing spaces and normalizes

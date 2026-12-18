@@ -911,7 +911,11 @@ function parseBlocks(lines, opts){
       const info = unescapeString(f.info.replace(/[ \t]+$/, ''));
       const lang = info.split(/[ \t]/)[0];
       const cls = info ? ' class="language-' + encAttr(lang) + '"' : '';
-      frags.push(withLine('<pre><code' + cls + '>' + escText(content.join('\n') + (content.length ? '\n' : '')) + '</code></pre>\n', srcLineAttr(opts, openIdx)));
+      const hl = hlLangOf(info);
+      const body = hl
+        ? highlightHTML(content, hl) + (content.length ? '\n' : '')
+        : escText(content.join('\n') + (content.length ? '\n' : ''));
+      frags.push(withLine('<pre><code' + cls + '>' + body + '</code></pre>\n', srcLineAttr(opts, openIdx)));
       continue;
     }
 
@@ -1155,19 +1159,170 @@ function lint(text, info){
   return issues;
 }
 
+/* ===== Подсветка кода =====
+   Ручной сканер по символам с состоянием блочных комментариев между строками
+   (в Rust они вкладываются — глубина, в остальных — флаг «открыт/закрыт»).
+   Порт src/highlight.rs проекта md2ansi. Токены: kw/str/com/num, plain — без
+   обёртки. Блок без языка не подсвечивается: угадывать язык по тексту —
+   плодить ложные срабатывания; math и mermaid — не код и не подсвечивается. */
+const HL_LANGS = {
+  rust: 'rust', rs: 'rust',
+  js: 'js', javascript: 'js', ts: 'js', typescript: 'js', jsx: 'js', tsx: 'js',
+  python: 'py', py: 'py', python3: 'py',
+  sh: 'sh', bash: 'sh', zsh: 'sh', shell: 'sh',
+  go: 'go', golang: 'go',
+  c: 'c', cpp: 'c', 'c++': 'c', h: 'c', hpp: 'c',
+  json: 'json',
+};
+// язык блока по info-строке забора; null — подсветки не будет
+function hlLangOf(info){
+  if (!info) return null;
+  const first = info.split(/[ \t]/)[0].toLowerCase();
+  if (first === 'math' || first === 'mermaid') return null;
+  return HL_LANGS[first] || 'generic';
+}
+const HL_KW = {
+  rust: ['as', 'async', 'await', 'break', 'const', 'continue', 'crate', 'dyn', 'else', 'enum', 'extern', 'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod', 'move', 'mut', 'pub', 'ref', 'return', 'self', 'Self', 'static', 'struct', 'super', 'trait', 'true', 'type', 'unsafe', 'use', 'where', 'while'],
+  js: ['async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'delete', 'do', 'else', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'let', 'new', 'null', 'of', 'return', 'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'undefined', 'var', 'void', 'while', 'yield'],
+  py: ['and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'False', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'None', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'True', 'try', 'while', 'with', 'yield'],
+  sh: ['case', 'do', 'done', 'elif', 'else', 'esac', 'fi', 'for', 'function', 'if', 'in', 'return', 'then', 'until', 'while'],
+  go: ['break', 'case', 'chan', 'const', 'continue', 'default', 'defer', 'else', 'fallthrough', 'for', 'func', 'go', 'goto', 'if', 'import', 'interface', 'map', 'package', 'range', 'return', 'select', 'struct', 'switch', 'type', 'var'],
+  c: ['auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extern', 'false', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long', 'nullptr', 'register', 'return', 'short', 'signed', 'sizeof', 'static', 'struct', 'switch', 'template', 'this', 'true', 'typedef', 'typename', 'union', 'unsigned', 'void', 'while', 'class', 'namespace', 'public', 'private', 'protected', 'virtual'],
+  json: ['true', 'false', 'null'],
+  generic: [],
+};
+const HL_LINE_COMMENT = { rust: ['//'], js: ['//'], go: ['//'], c: ['//'], py: ['#'], sh: ['#'], generic: ['//', '#'], json: [] };
+const HL_BLOCK = { rust: true, js: true, go: true, c: true };
+const HL_NEST = { rust: true }; // вкладываются ли блочные комментарии
+function hlIsWordCh(c){ return c === '_' || /[\p{L}\p{N}]/u.test(c); }
+// Сканер одной строки: возвращает прогоны [текст, токен]; состояние блочного
+// комментария (blockDepth) тянется между строками вызова
+function HlScanner(lang){ this.lang = lang; this.blockDepth = 0; }
+HlScanner.prototype.line = function(s){
+  const out = [];
+  const push = (text, tok) => {
+    if (!text) return;
+    const last = out[out.length - 1];
+    if (last && last[1] === tok) { last[0] += text; return; }
+    out.push([text, tok]);
+  };
+  const kw = HL_KW[this.lang];
+  const lc = HL_LINE_COMMENT[this.lang];
+  const bcomment = !!HL_BLOCK[this.lang];
+  const nesting = !!HL_NEST[this.lang];
+  const n = s.length;
+  let plain = '';
+  let i = 0;
+  const flushPlain = () => { if (plain) { push(plain, 'plain'); plain = ''; } };
+  while (i < n) {
+    const rest = s.slice(i);
+    // внутри блочного комментария: конец — первая */; в Rust вложенные /*
+    // углубляют, в остальных языках это просто текст
+    if (this.blockDepth > 0) {
+      const close = rest.indexOf('*/');
+      const open = nesting ? rest.indexOf('/*') : -1;
+      if (open !== -1 && (close === -1 || open < close)) {
+        push(rest.slice(0, open + 2), 'com');
+        this.blockDepth++;
+        i += open + 2;
+      } else if (close !== -1) {
+        push(rest.slice(0, close + 2), 'com');
+        this.blockDepth--;
+        i += close + 2;
+        if (this.blockDepth === 0) continue; // хвост строки — обычный разбор
+      } else {
+        push(rest, 'com');
+        return out; // вся строка — комментарий
+      }
+      continue;
+    }
+    // строчный комментарий — до конца строки
+    if (lc.some(p => rest.startsWith(p))) { flushPlain(); push(rest, 'com'); return out; }
+    // начало блочного комментария: маркер потребляется сразу — иначе он
+    // встанет вложенным открытием в тот же скан
+    if (bcomment && rest.startsWith('/*')) { flushPlain(); push('/*', 'com'); this.blockDepth++; i += 2; continue; }
+    const c = s[i];
+    // в универсальном режиме апостроф внутри слова (don't, d'article) —
+    // не открывающая кавычка: язык неизвестен, текст может оказаться прозой
+    if (c === "'" && this.lang === 'generic' && i > 0 && hlIsWordCh(s[i - 1])) { plain += c; i++; continue; }
+    // время жизни Rust: 'a, 'static — не строка; «'x'» — литерал одного знака,
+    // его оставляем ветке строк
+    if (c === "'" && this.lang === 'rust' && i + 1 < n) {
+      const next = s[i + 1];
+      if (/[\p{L}_]/u.test(next)) {
+        let j = i + 1;
+        while (j < n && hlIsWordCh(s[j])) j++;
+        if (!(j === i + 2 && s[j] === "'")) { flushPlain(); push(s.slice(i, j), 'plain'); i = j; continue; }
+      }
+    }
+    // строки: "…" и '…' с \-экранированием (в shell они равноправны);
+    // в JSON только двойная кавычка
+    if ((c === '"' || c === "'") && (this.lang !== 'json' || c === '"')) {
+      flushPlain();
+      const start = i;
+      i++;
+      while (i < n) {
+        if (s[i] === '\\' && i + 1 < n) { i += 2; continue; }
+        if (s[i] === c) { i++; break; }
+        i++;
+      }
+      push(s.slice(start, Math.min(i, n)), 'str');
+      continue;
+    }
+    // числа: десятичные и 0x-hex с _
+    if (c >= '0' && c <= '9' && (i === 0 || !hlIsWordCh(s[i - 1]))) {
+      flushPlain();
+      const start = i;
+      if (c === '0' && i + 1 < n && (s[i + 1] === 'x' || s[i + 1] === 'X')) {
+        i += 2;
+        while (i < n && (/[0-9a-fA-F]/.test(s[i]) || s[i] === '_')) i++;
+      } else {
+        while (i < n && ((s[i] >= '0' && s[i] <= '9') || s[i] === '_')) i++;
+      }
+      push(s.slice(start, i), 'num');
+      continue;
+    }
+    // слова: ключевые слова
+    if (/[\p{L}_]/u.test(c)) {
+      const start = i;
+      while (i < n && hlIsWordCh(s[i])) i++;
+      const word = s.slice(start, i);
+      if (kw.includes(word)) { flushPlain(); push(word, 'kw'); continue; }
+      plain += word;
+      continue;
+    }
+    plain += c;
+    i++;
+  }
+  flushPlain();
+  return out;
+};
+// HTML фенса с подсветкой: прогоны сканера оборачиваются в span (plain — без
+// обёртки); строки содержимого подаются по одной, \n между ними сохраняется
+function highlightHTML(lines, lang){
+  const h = new HlScanner(lang);
+  return lines.map(l => h.line(l).map(r => r[1] === 'plain'
+    ? escText(r[0])
+    : '<span class="md-tok-' + r[1] + '">' + escText(r[0]) + '</span>').join('')).join('\n');
+}
+
 /* ===== Санитайзер: whitelist-обход DOM ===== */
 const SAFE_TAGS = new Set(['A','IMG','P','BR','HR','H1','H2','H3','H4','H5','H6',
   'STRONG','EM','B','I','DEL','S','CODE','PRE','BLOCKQUOTE','UL','OL','LI',
-  'TABLE','THEAD','TBODY','TR','TH','TD']);
+  'TABLE','THEAD','TBODY','TR','TH','TD','SPAN']);
 const SAFE_ATTRS = {
   A: ['href','title','rel','target'],
   IMG: ['src','alt','title','loading'],
   TH: ['align'], TD: ['align'], OL: ['start'],
   CODE: ['class'], // только language-* от info-строки забора, см. проверку ниже
+  SPAN: ['class'], // только токены подсветки кода, см. проверку ниже
 };
 // Та же проверка схемы, что и в safeHref (белый список схем), чтобы два
 // эшелона фильтрации не расходились
 const LANG_CLASS_RE = /^language-[A-Za-z0-9_.+-]*$/;
+// классы токенов подсветки: их испускает только сканер, сырой HTML парсером
+// не пропускается никогда — чужой span с чужим классом теряет class
+const TOK_CLASS_RE = /^md-tok-(kw|str|com|num)$/;
 // Служебные data-атрибуты, выживающие санитайзер: привязка блока превью
 // к строке исходника (скролл-синк). Значение — число, записанное парсером.
 const KEEP_DATA_ATTRS = new Set(['data-md-line']);
@@ -1193,6 +1348,10 @@ function sanitizeHTMLSafe(html){
     if (name === 'CODE') {
       const cls = node.getAttribute('class') || '';
       if (cls && !LANG_CLASS_RE.test(cls)) node.removeAttribute('class');
+    }
+    if (name === 'SPAN') {
+      const cls = node.getAttribute('class') || '';
+      if (cls && !TOK_CLASS_RE.test(cls)) node.removeAttribute('class');
     }
     const allowed = SAFE_ATTRS[name] || [];
     Array.from(node.attributes).forEach(a => {
@@ -1251,6 +1410,11 @@ const STYLE = [
 '.md-preview-content h1, .md-preview-content h2, .md-preview-content h3, .md-preview-content h4 { font-weight:700; line-height:1.3; }',
 '.md-preview-content pre { background:#0f172a; color:#e2e8f0; padding:14px 16px; border-radius:8px; overflow-x:auto; font-size:.9em; }',
 '.md-preview-content pre code { background:none; padding:0; color:inherit; }',
+/* токены подсветки на тёмном фоне блока кода */
+'.md-preview-content .md-tok-kw { color:#93c5fd; }',
+'.md-preview-content .md-tok-str { color:#86efac; }',
+'.md-preview-content .md-tok-com { color:#94a3b8; font-style:italic; }',
+'.md-preview-content .md-tok-num { color:#fcd34d; }',
 '.md-preview-content blockquote { border-inline-start:3px solid #cbd5e1; background:var(--md-surface); border-start-start-radius:0; border-end-start-radius:0; border-start-end-radius:8px; border-end-end-radius:8px; padding:8px 16px; color:var(--md-muted); margin:0 0 16px; }',
 '.md-preview-content table { border-collapse:collapse; margin:0 0 16px; }',
 '.md-preview-content th, .md-preview-content td { border:1px solid var(--md-border); padding:6px 13px; }',
