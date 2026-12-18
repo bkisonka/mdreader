@@ -2608,22 +2608,25 @@ function layoutFrac(num, den, fs, withRule){
 function layoutSqrt(n, fs){
   const rad = layoutNode(n.rad, fs);
   const idx = n.index ? layoutNode(n.index, fs * 0.7) : null;
-  const lead = 0.45 * fs + (idx ? idx.w + 0.06 * fs : 0);
-  const topY = -rad.asc - 0.12 * fs;
-  const botY = Math.max(rad.desc * 0.6, 0.3 * fs);
+  const lw = Math.max(1, fs * 0.055);
+  const topY = -rad.asc - 0.16 * fs;          // черта над радикалом
+  const botY = Math.max(rad.desc * 0.7, 0.3 * fs);
+  const lead = 0.62 * fs + (idx ? idx.w + 0.08 * fs : 0); // место под крючок и показатель
   const bx = bxCompose([{ b: rad, dx: lead, dy: 0 }]);
-  // знак корня: крючок слева внизу, длинная диагональ к верхней черте
-  bx.ops.push({ op: 'pl', lw: Math.max(1, fs * 0.055), pts: [
-    [lead - 0.5 * fs, botY * 0.72],
+  // знак корня: крючок слева внизу и диагональ к началу черты
+  bx.ops.push({ op: 'pl', lw, pts: [
+    [lead - 0.58 * fs, botY * 0.55],
     [lead - 0.3 * fs, botY],
     [lead, topY],
   ] });
-  bx.ops.push({ op: 'l', x1: lead, y1: topY, x2: lead + rad.w + 0.15 * fs, y2: topY, lw: Math.max(1, fs * 0.055) });
+  // черта — во всю ширину радикала с полями
+  bx.ops.push({ op: 'l', x1: lead - 0.04 * fs, y1: topY, x2: lead + rad.w + 0.22 * fs, y2: topY, lw });
   if (idx) {
-    const ib = bxCompose([{ b: idx, dx: 0, dy: topY + idx.asc }]);
+    // показатель корня — слева сверху, под чертой
+    const ib = bxCompose([{ b: idx, dx: 0, dy: topY + idx.asc - 0.08 * fs }]);
     bx.ops = ib.ops.concat(bx.ops);
   }
-  bx.w = Math.max(bx.w, lead + rad.w + 0.15 * fs);
+  bx.w = Math.max(bx.w, lead + rad.w + 0.22 * fs);
   bx.asc = Math.max(bx.asc, -topY);
   bx.desc = Math.max(bx.desc, botY);
   return bx;
@@ -2640,9 +2643,9 @@ function delimGlyphBox(d, innerAsc, innerDesc, fs){
     }
     return { w: (n === 1 ? 0.12 : 0.26) * fs, asc: ih / 2, desc: ih / 2, ops: lines };
   }
-  const probe = mathMeasure(d, false, 1);
-  const gh = probe.asc + probe.desc || 1;
-  const size = Math.max(fs, ih / gh);
+  // глиф-скобка в serif занимает по высоте примерно свой font-size:
+  // берём размер равным высоте содержимого (кап 0.92 — запас на петли глифа)
+  const size = Math.max(fs, ih * 0.92);
   const m = mathMeasure(d, false, size);
   return { w: m.w, asc: m.asc, desc: m.desc, ops: [{ op: 't', s: d, x: 0, y: 0, it: false, size }] };
 }
@@ -2688,6 +2691,7 @@ function layoutTable(n, fs){
   const rowH = cellBoxes.map(r => Math.max(1, ...r.map(b => b.asc + b.desc)));
   const totalH = rowH.reduce((a, h) => a + h, 0) + rowGap * Math.max(0, cellBoxes.length - 1);
   const alignCols = n.env === 'align' || n.env === 'eqnarray' || n.env === 'array';
+  const leftCols = n.env === 'cases' || n.env === 'substack'; // как в TeX
   const centerRow = n.env === 'gather';
   const parts = [];
   let topOff = 0;
@@ -2700,7 +2704,7 @@ function layoutTable(n, fs){
       const b = cellBoxes[k][i];
       let dx = colX[i];
       if (alignCols) dx += i % 2 === 0 ? colW[i] - b.w : 0; // чётные — вправо, нечётные — влево
-      else dx += (colW[i] - b.w) / 2;
+      else if (!leftCols) dx += (colW[i] - b.w) / 2; // матрица — по центру колонки
       const dy = rowTopY + rowH[k] / 2 + (b.asc - b.desc) / 2;
       parts.push({ b, dx: dx + rowShift, dy });
     }
