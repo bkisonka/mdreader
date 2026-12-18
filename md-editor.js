@@ -231,7 +231,7 @@ function encodeUri(u){
    скобки ссылки не закрываются внутри код-спанов и автоссылок. */
 // Без флага y: exec ищет ближайший спецсимвол от lastIndex — при его
 // отсутствии в текущей позиции остаток строки нельзя выбрасывать
-const INLINE_SPECIAL = /[\\`<_~[*&\n]/;
+const INLINE_SPECIAL = /[\\`<_~[*&$\n]/;
 // Находит закрывающую серию из ровно n кавычек; -1, если её нет
 function codeSpanClose(raw, from, n){
   for (let j = from; j < raw.length; ) {
@@ -259,6 +259,17 @@ function renderInline(raw, refs, depth){
     if (!jump) { text += escText(raw.slice(i)); i = raw.length; continue; }
     if (jump.index > i) { text += escText(raw.slice(i, jump.index)); i = jump.index; }
     const c = raw[i];
+    // формула в записи LaTeX: \(…\) — инлайн, \[…\] — выключная; до ветки
+    // экранирования, иначе скобки съедаются как пунктуация
+    if (c === '\\' && (raw[i + 1] === '(' || raw[i + 1] === '[')) {
+      const sp = bracketSpan(raw, i);
+      if (sp && !(sp.display && raw.slice(i + 2, sp.end - 2).indexOf('\n') !== -1)) {
+        const body = raw.slice(i + 2, sp.end - 2);
+        flush();
+        pushHtml(renderHooks && renderHooks.math ? mathPlaceholder(body, sp.display) : mathSourceHTML(body));
+        i = sp.end; continue;
+      }
+    }
     // экранирование: обратный слэш + знак пунктуации -> literal
     if (c === '\\' && i + 1 < raw.length && isPunct(raw[i + 1])) {
       text += escText(raw[i + 1]); i += 2; continue;
@@ -320,6 +331,26 @@ function renderInline(raw, refs, depth){
         pushHtml(li.html); i = li.end; continue;
       }
       text += '['; i++; continue;
+    }
+    // формула: $…$ или $$…$$ (правила Pandoc mathWith — см. mathSpan);
+    // серия из 3+ долларов — литерал; многострочная выключная пара сюда
+    // не доходит: абзац режется ею заранее (renderParagraph → splitDisplayParts)
+    if (c === '$') {
+      let run = 0;
+      while (raw[i + run] === '$') run++;
+      if (run > 2) { text += escText(raw.slice(i, i + run)); i += run; continue; }
+      const sp = mathSpan(raw, i, run);
+      if (sp.kind === 'closed') {
+        const body = raw.slice(i + run, sp.end - run);
+        if (!(run === 2 && body.indexOf('\n') !== -1)) {
+          flush();
+          pushHtml(renderHooks && renderHooks.math ? mathPlaceholder(body, run === 2) : mathSourceHTML(body));
+          i = sp.end; continue;
+        }
+        text += escText(raw.slice(i, i + run)); i += run; continue;
+      }
+      if (sp.kind === 'refused') { text += escText(raw.slice(i, i + run)); i += run; continue; }
+      text += escText(raw.slice(i, sp.end)); i = sp.end; continue;
     }
     // серии разделителей акцентов
     if (c === '*' || c === '_' || c === '~') {
@@ -521,6 +552,30 @@ function renderParagraph(lines, refs, tight){
   // жёсткие переносы работают через границы строк; мягкий перенос строки —
   // перевод строки в HTML (по спеке), жёсткий — <br /> (см. renderInline).
   const body = lines.join('\n').replace(/[ \t]+$/, '');
+  // Выключная пара ($$…$$, \[…\]), пересёкшая строки абзаца, рвёт его на
+  // блоки: текст — своими <p>, каждая пара — блочной формулой. Переносы
+  // строки вплотную к паре и жёсткий разрыв на её месте — не текст.
+  if (renderHooks && renderHooks.math) {
+    const parts = splitDisplayParts(body);
+    if (parts) {
+      let out = '';
+      for (let k = 0; k < parts.length; k++) {
+        const p = parts[k];
+        if (p.t === 'display') {
+          out += mathPlaceholder(body.slice(p.from, p.to), true);
+          continue;
+        }
+        let s = body.slice(p.from, p.to);
+        if (k > 0 && parts[k - 1].t === 'display') s = s.replace(/^[ \t]*\n/, '');
+        if (k + 1 < parts.length && parts[k + 1].t === 'display') s = s.replace(/[ \t]*\n$/, '').replace(/\\+$/, '');
+        s = s.replace(/^[ \t]+/, '');
+        if (!s.trim()) continue;
+        const h = renderInline(s, refs);
+        out += tight ? h : '<p>' + h + '</p>\n';
+      }
+      return out;
+    }
+  }
   const out = renderInline(body, refs);
   return tight ? out : '<p>' + out + '</p>\n';
 }
@@ -716,6 +771,7 @@ function peelLinkDefs(lines, refs){
    со стартовым номером 1; маркированный — только непустым пунктом. */
 function interruptsNonList(l, next){
   if (fenceAt(l)) return true;
+  if (mathOpenAt(l)) return true; // блок формулы прерывает абзац как забор
   if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(l)) return true; // ATX-заголовок
   if (/^ {0,3}>/.test(l)) return true;                 // цитата
   if (/^ {0,3}(?:- *){3,}$/.test(l) || /^ {0,3}(?:\* *){3,}$/.test(l) || /^ {0,3}(?:_ *){3,}$/.test(l)) return true; // разрыв
@@ -742,6 +798,7 @@ function paraOpenAfter(l){
     if (q) { s = s.slice(q[0].length); if (!s.trim()) return false; continue; }
     if (/^ {4}/.test(s)) return false;
     if (fenceAt(s)) return false;
+    if (mathOpenAt(s)) return false;
     if (/^ {0,3}#{1,6}[ \t]/.test(s)) return false;
     if (/^ {0,3}(?:- *){3,}$/.test(s) || /^ {0,3}(?:\* *){3,}$/.test(s) || /^ {0,3}(?:_ *){3,}$/.test(s)) return false;
     const lm = s.match(/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/);
@@ -767,6 +824,7 @@ function parseList(lines, start, refs, depth, collect, ctx, srcLines){
   let paraOpen = false;
   let deepBlock = false; // открыт вложенный блок (список/фенс)
   let openFence = null;
+  let openMath = false; // открыт вложенный блок формулы ($$ … $$)
   let gapBlank = false; // пустые строки идут подряд с последней непустой строки
   let i = start;
   // раскрытие следующей строки дорого на длинных строках — только по необходимости
@@ -784,7 +842,7 @@ function parseList(lines, start, refs, depth, collect, ctx, srcLines){
       if (cur.blankStart) { cur = null; gapBlank = true; paraOpen = false; i++; continue; }
       cur.content.push('');
       cur.origin.push(ctx ? ctx.origin[i] : -1);
-      cur.kinds.push(openFence ? 'f' : deepBlock ? 'd' : 'b');
+      cur.kinds.push(openFence || openMath ? 'f' : deepBlock ? 'd' : 'b');
       gapBlank = true;
       paraOpen = false;
       i++; continue;
@@ -798,7 +856,9 @@ function parseList(lines, start, refs, depth, collect, ctx, srcLines){
       cur.origin.push(ctx ? ctx.origin[i] : -1);
       cur.kinds.push('t');
       if (openFence) { if (closesFence(inner, openFence)) { openFence = null; deepBlock = false; } }
+      else if (openMath) { if (mathCloseLine(inner)) { openMath = false; deepBlock = false; } }
       else if (fenceAt(inner)) { deepBlock = true; openFence = fenceAt(inner); }
+      else if (mathOpenAt(inner)) { deepBlock = true; openMath = true; }
       else deepBlock = indent > cur.col ? deepBlock : isListMarkerLine(inner);
       paraOpen = paraOpenAfter(inner);
       gapBlank = false;
@@ -817,7 +877,7 @@ function parseList(lines, start, refs, depth, collect, ctx, srcLines){
       // пустые строки непосредственно перед новым пунктом делают список
       // свободным (loose) — правило линейного промежутка из спеки
       if (gapBlank) loose = true;
-      deepBlock = false; openFence = null; gapBlank = false;
+      deepBlock = false; openFence = null; openMath = false; gapBlank = false;
       // пункт с пустой первой строкой: отступ содержимого всегда маркер+1
       const blankItem = m[4] === undefined || m[4] === '';
       const afterM = (m[3] || '').length - (m[4] || '').length;
@@ -826,6 +886,7 @@ function parseList(lines, start, refs, depth, collect, ctx, srcLines){
       cur = { content: [ex.slice(col)], origin: [ctx ? ctx.origin[i] : -1], kinds: ['t'], blankStart: blankItem, col };
       paraOpen = paraOpenAfter(cur.content[0]);
       if (fenceAt(cur.content[0])) { deepBlock = true; openFence = fenceAt(cur.content[0]); }
+      else if (mathOpenAt(cur.content[0])) { deepBlock = true; openMath = true; }
       else deepBlock = isListMarkerLine(cur.content[0]);
       items.push(cur);
       i++; continue;
@@ -910,12 +971,60 @@ function parseBlocks(lines, opts){
       // info-строка: экранирования/entities снимаются, берётся первое слово
       const info = unescapeString(f.info.replace(/[ \t]+$/, ''));
       const lang = info.split(/[ \t]/)[0];
+      // fence math — тот же блок формулы, что $$ (порт blocks.rs)
+      if (lang === 'math' && renderHooks && renderHooks.math) {
+        frags.push(withLine('<MD-MATH data-src="' + encAttr(encodeURIComponent(content.join('\n'))) + '" data-display="1"></MD-MATH>\n', srcLineAttr(opts, openIdx)));
+        continue;
+      }
       const cls = info ? ' class="language-' + encAttr(lang) + '"' : '';
       const hl = hlLangOf(info);
       const body = hl
         ? highlightHTML(content, hl) + (content.length ? '\n' : '')
         : escText(content.join('\n') + (content.length ? '\n' : ''));
       frags.push(withLine('<pre><code' + cls + '>' + body + '</code></pre>\n', srcLineAttr(opts, openIdx)));
+      continue;
+    }
+
+    // блок формулы: $$ отдельной строкой или $$…$$ одной строкой
+    // (по смыслу — код-фенс: содержимое дословно, пустые строки хранятся)
+    const mo = mathOpenAt(line);
+    if (mo) {
+      const openIdx = i;
+      let content;
+      let closed;
+      if (mo.oneLine !== undefined) {
+        i += 1;
+        content = mo.oneLine ? mo.oneLine + '\n' : '';
+        closed = true;
+      } else {
+        const indent = line.match(/^ */)[0].length;
+        i++;
+        const buf = [];
+        while (i < lines.length && !mathCloseLine(expandTabs(lines[i]))) { buf.push(lines[i]); i++; }
+        closed = i < lines.length;
+        if (closed) i++;
+        else while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
+        // содержимое теряет отступ до уровня открывателя, как у забора
+        content = buf.map(l => {
+          const ex = expandTabs(l);
+          const lead = ex.match(/^ */)[0].length;
+          return ex.slice(Math.min(lead, indent));
+        }).join('\n');
+        if (content) content += '\n';
+      }
+      // маска «строки внутри блока формулы» для линтера
+      if (opts.ctx) {
+        for (let k = openIdx; k < i; k++) {
+          const o = opts.ctx.origin[k];
+          if (o >= 0) opts.ctx.math[o] = true;
+        }
+        if (!closed) opts.ctx.unclosedMath.push(opts.ctx.origin[openIdx]);
+      }
+      if (opts.collect) continue;
+      frags.push(withLine(renderHooks && renderHooks.math
+        ? '<MD-MATH data-src="' + encAttr(encodeURIComponent(content.replace(/\n$/, ''))) + '" data-display="1"></MD-MATH>\n'
+        : '<pre><code class="language-math">' + escText(content) + '</code></pre>\n',
+        srcLineAttr(opts, openIdx)));
       continue;
     }
 
@@ -1075,6 +1184,9 @@ function parseBlocks(lines, opts){
 // parseMarkdown на том же тексте, поэтому «строки внутри кода» линтер определяет
 // теми же правилами, что и рендер: контейнеры, символ/длина закрывателя, info
 let lastFenceInfo = null;
+// Хуки рендера формул/диаграмм (плейсхолдеры вместо кода) — на время
+// рендер-прохода parseMarkdown; снимаются после (прецедент: expandTabsCache)
+let renderHooks = null;
 function parseMarkdown(text, opts){
   opts = opts || {};
   // NUL заменяется на U+FFFD (правило безопасности спеки); \x00 внутри —
@@ -1084,26 +1196,95 @@ function parseMarkdown(text, opts){
   // (регистрируются глобально, первое определение выигрывает), затем рендер.
   expandTabsCache = new Map();
   emitSrcLines = !!opts.srcLines;
+  renderHooks = opts.hooks || null;
   const refs = {};
   parseBlocks(lines, { refs, collect: true, tight: false });
   // контекст маски заборов для линтера: параллельный массив исходных индексов
-  const lintCtx = { origin: lines.map((_, k) => k), fenced: new Array(lines.length).fill(false), unclosedArr: [] };
+  const lintCtx = { origin: lines.map((_, k) => k), fenced: new Array(lines.length).fill(false),
+    math: new Array(lines.length).fill(false), unclosedArr: [], unclosedMath: [] };
   const html = parseBlocks(lines, { refs, tight: false, ctx: lintCtx, srcLines: opts.srcLines });
   expandTabsCache = null;
   emitSrcLines = false;
-  lastFenceInfo = { fenced: lintCtx.fenced, unclosed: lintCtx.unclosedArr.length > 0 };
+  renderHooks = null;
+  lastFenceInfo = { fenced: lintCtx.fenced, unclosed: lintCtx.unclosedArr.length > 0,
+    math: lintCtx.math, unclosedMath: lintCtx.unclosedMath };
   return html;
 }
 
 /* ===== Линтер ===== */
+// Непарные открывающие $ и зоны закрытых инлайн-формул — тем же сканером,
+// что и парсер (mathSpan): линтер и рендер не расходятся в том, где формула.
+// Строка, в которой каждый непарный доллар стоит перед цифрой, — цены:
+// в отчёт не попадает. Заполняет zones (индексы в тексте) и inlineMath.
+function mathUnpaired(lines, fenced, math, zones, inlineMath){
+  const starts = [];
+  let acc = 0;
+  for (const l of lines) { starts.push(acc); acc += l.length + 1; }
+  const total = acc;
+  const text = lines.join('\n');
+  const lineOf = idx => {
+    let lo = 0, hi = starts.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= idx) lo = mid; else hi = mid - 1; }
+    return lo;
+  };
+  const out = [];
+  const perLine = new Map();
+  const markZone = (from, to) => {
+    zones.push({ from, to });
+    const a = lineOf(from), b = lineOf(Math.max(from, to - 1));
+    for (let k = a; k <= b; k++) inlineMath[k] = true;
+  };
+  let i = 0;
+  while (i < total) {
+    const ln = lineOf(i);
+    const nl = text.indexOf('\n', i);
+    const lineEnd = nl === -1 ? total - 1 : nl;
+    if (fenced[ln] || (math && math[ln])) { i = lineEnd + 1; continue; }
+    const c = text[i];
+    if (c === '\\' && i + 1 < total) { i += 2; continue; }
+    if (c === '`') {
+      let rn = 0;
+      while (text[i + rn] === '`') rn++;
+      const ce = codeSpanClose(text, i + rn, rn);
+      i = ce !== -1 ? ce + rn : i + rn;
+      continue;
+    }
+    if (c === '$') {
+      let run = 0;
+      while (text[i + run] === '$') run++;
+      if (run > 2) { i += run; continue; }
+      if (!dollarOpener(text, i, run)) { i += run; continue; }
+      const sp = mathSpan(text, i, run);
+      if (sp.kind === 'closed') { markZone(i, sp.end); i = sp.end; continue; }
+      if (sp.kind === 'refused') {
+        const ch = text[i + run];
+        if (!perLine.has(ln)) perLine.set(ln, []);
+        perLine.get(ln).push({ why: sp.why, beforeDigit: ch !== undefined && ch >= '0' && ch <= '9' });
+        i += run; continue;
+      }
+      i += run; continue;
+    }
+    i++;
+  }
+  perLine.forEach((arr, ln) => {
+    if (arr.every(x => x.beforeDigit)) return; // строка цен: $5 и $10 — не формулы
+    const why = arr[0].why;
+    out.push({ line: ln + 1, msg: why === 'closer' ? 'Непарный $ — закрывающий не найден'
+      : why === 'space' ? 'Непарный $ — пробел перед закрывающим (или это цена)'
+      : 'Непарный $ — сразу после закрывающего идёт цифра' });
+  });
+  return out;
+}
 function lint(text, info){
   const issues = [];
   const lines = text.split('\n');
   // какие строки — внутри забора кода: из парсера, при его отсутствии — линейный скан
-  let fenced, unclosedFence;
+  let fenced, unclosedFence, math = null, unclosedMath = [];
   if (info && info.fenced && info.fenced.length === lines.length) {
     fenced = info.fenced;
     unclosedFence = !!info.unclosed;
+    math = info.math && info.math.length === lines.length ? info.math : null;
+    unclosedMath = Array.isArray(info.unclosedMath) ? info.unclosedMath : [];
   } else {
     fenced = new Array(lines.length).fill(false);
     let inFence = null;
@@ -1120,9 +1301,14 @@ function lint(text, info){
     });
     unclosedFence = !!inFence;
   }
+  // зоны инлайн-формул: в них строки не проверяются вовсе — бэктик в формуле
+  // не незакрытый код-спан, пробел на стыке строк — не хвостовой пробел
+  const zones = [];
+  const inlineMath = new Array(lines.length).fill(false);
+  const unpaired = mathUnpaired(lines, fenced, math, zones, inlineMath);
   lines.forEach((l, idx) => {
     const ln = idx + 1;
-    if (fenced[idx]) return;
+    if (fenced[idx] || (math && math[idx]) || inlineMath[idx]) return;
     const tw = (l.match(/[ \t]+$/) || [''])[0];
     if (tw && tw !== '  ') issues.push({ line: ln, type: 'warn', msg: 'Хвостовые пробелы (ровно два пробела в конце строки — это перенос)', fix: true });
     // экранированные кавычки (\`) — literal по спеке, в нечётность не играют
@@ -1141,8 +1327,12 @@ function lint(text, info){
     });
   });
   if (unclosedFence) issues.push({ line: lines.length, type: 'error', msg: 'Незакрытый блок кода', fix: true });
+  unclosedMath.forEach(o => {
+    if (Number.isInteger(o) && o >= 0) issues.push({ line: o + 1, type: 'error', msg: 'Незакрытый блок формулы ($$ или \\[)', fix: true });
+  });
+  unpaired.forEach(u => issues.push({ line: u.line, type: 'warn', msg: u.msg, fix: false }));
   for (let i = 0; i < lines.length; i++) {
-    if (fenced[i]) continue;
+    if (fenced[i] || (math && math[i])) continue;
     // детект таблицы как в парсере: заголовок содержит «|», разделитель той же длины
     if (lines[i].indexOf('|') !== -1 && i + 1 < lines.length && isTableSep(lines[i + 1]) &&
         splitCells(lines[i]).length === splitCells(lines[i + 1]).length) {
@@ -1306,16 +1496,1215 @@ function highlightHTML(lines, lang){
     : '<span class="md-tok-' + r[1] + '">' + escText(r[0]) + '</span>').join('')).join('\n');
 }
 
+/* ===== Формулы: делимитеры (порт src/inline.rs md2ansi) =====
+   Формула $…$ по правилам mathWith Pandoc: содержимое непустое, закрывающий
+   $ — первая же серия не короче открывающей и не перед цифрой (иначе «US$5 и
+   CA$10» было бы формулой). Запись LaTeX: \(…\) инлайн, \[…\] выключная.
+   Что встретилось раньше — то и поглощает: `$`x`$` — формула, `$`x$` — код. */
+// Открывающий $ может начать формулу, только если за ним стоит непробельный
+// символ (конец текста — тоже «пробел»); выключной паре $$ пробел разрешён
+function dollarOpener(raw, i, n){
+  if (n === 2) return i + 2 < raw.length;
+  const c = raw[i + 1];
+  return c !== undefined && !isAsciiWs(c);
+}
+// Формула с открывающей серией из n (1|2) долларов в позиции i. kind:
+// closed — формула до end; refused — открыватель без пары (why — причина
+// для линтера: space|digit|closer); text — не формула, текст до end.
+// Экранированные \$ парами пропускаются; пробел в паре — не «пробел перед
+// закрывающим» ($\ $ — формула). Отказ не запоминается: поиск доходит лишь
+// до ближайшей серии долларов, прогоны не перекрываются, разбор линеен.
+function mathSpan(raw, i, n){
+  if (!dollarOpener(raw, i, n)) return { kind: 'text', end: i + n };
+  const from = i + n;
+  let j = from;
+  let afterPair = false;
+  let solid = n === 1;
+  while (j < raw.length) {
+    if (raw[j] === '\\' && j + 1 < raw.length) { j += 2; afterPair = true; solid = true; continue; }
+    if (raw[j] === '$') {
+      let m = 0;
+      while (raw[j + m] === '$') m++;
+      if (m < n) { j += m; afterPair = false; solid = true; continue; }
+      // пустая пара $$ $$ — не формула и не оборванная
+      if (n === 2 && !solid && j > from) return { kind: 'text', end: j + n };
+      const prev = raw[j - 1];
+      const afterSpace = !afterPair && (prev === ' ' || prev === '\t' || prev === '\n');
+      // инлайну $…$ пробел перед закрывающим запрещён, паре $$ — нет
+      const spaced = (j > from && !afterSpace) || (n === 2 && solid);
+      const after = raw[j + n];
+      if (spaced && !(after !== undefined && after >= '0' && after <= '9'))
+        return { kind: 'closed', end: j + n };
+      return { kind: 'refused', why: spaced ? 'digit' : 'space' };
+    }
+    if (!isAsciiWs(raw[j])) solid = true;
+    j++;
+    afterPair = false;
+  }
+  return { kind: 'refused', why: 'closer' };
+}
+// Формула \(…\) / \[…\] в позиции i: null — это не формула (литеральные
+// скобки). \( вплотную к содержимому, \[ терпит пробелы; за \] не должно
+// следовать ( или \( — так пишут скобки вокруг ссылки; \\ сразу после
+// открывателя — экранированный слеш (спека, пример 12)
+function bracketSpan(raw, i){
+  const nc = raw[i + 1];
+  let close, isDisplay;
+  if (nc === '(') {
+    const c2 = raw[i + 2];
+    if (c2 === undefined || c2 === ' ' || c2 === '\t' || c2 === '\n') return null;
+    close = ')'; isDisplay = false;
+  } else if (nc === '[') {
+    close = ']'; isDisplay = true;
+  } else return null;
+  if (raw[i + 2] === '\\' && raw[i + 3] === '\\') return null;
+  // \]\( — литеральные скобки вокруг ссылки: пара \[…\] перед \( не формула
+  if (isDisplay && i >= 2 && raw[i - 2] === '\\' && raw[i - 1] === ']') return null;
+  let j = i + 2;
+  while (j + 1 < raw.length) {
+    if (raw[j] !== '\\') { j++; continue; }
+    const nx = raw[j + 1];
+    if (nx === close) {
+      // пусто или одни пробелы — не формула; для \] — ещё и ссылка следом
+      const link = isDisplay && (raw[j + 2] === '(' || (raw[j + 2] === '\\' && raw[j + 3] === '('));
+      let blank = true;
+      for (let k = i + 2; k < j; k++) if (!isAsciiWs(raw[k])) { blank = false; break; }
+      return blank || link ? null : { end: j + 2, display: isDisplay };
+    }
+    // другая скобка с обратным слешем — не закрылась
+    if (nx === '(' || nx === '[' || nx === ')' || nx === ']') return null;
+    j += 2;
+  }
+  return null;
+}
+
+/* --- Блоки формул ($$ и \[): по смыслу — код-фенс (порт blocks.rs) --- */
+// Разделитель блока в начале строки (отступ до 3 пробелов)
+function delimAt(line){
+  let j = 0;
+  while (j < 3 && line[j] === ' ') j++;
+  const a = line[j], b = line[j + 1];
+  if (a === '$' && b === '$') return { k: j + 2, ch: '$' };
+  if (a === '\\' && (b === '[' || b === ']')) return { k: j + 2, ch: b };
+  return null;
+}
+function onlySpaces(s){ return /^[ \t]*$/.test(s); }
+// Закрывающая строка многострочного блока: только $$ или \] и пробелы;
+// какой парой блок открыт, здесь не помнят: \[ … $$ закрываются первой
+function mathCloseLine(line){
+  const d = delimAt(line);
+  return !!d && d.ch !== '[' && onlySpaces(line.slice(d.k));
+}
+function firstClose(s, close){
+  let j = 0;
+  while (j + 2 <= s.length) {
+    if (s[j] === close[0] && s[j + 1] === close[1]) return j;
+    j += s[j] === '\\' ? 2 : 1;
+  }
+  return -1;
+}
+// Открывающая строка блока. $$ без закрывателя на той же строке открывает
+// многострочный блок; $$x = 1 без пары — обычный текст (иначе строка прозы,
+// начатая с $$, глотала бы документ). \[…\] одной строкой требует непустого
+// содержимого. Возвращает {multi:true} | {oneLine} | null
+function mathOpenAt(line){
+  const d = delimAt(line);
+  if (!d || d.ch === ']') return null;
+  const close = d.ch === '[' ? '\\]' : '$$';
+  const rest = line.slice(d.k);
+  if (onlySpaces(rest)) return { multi: true };
+  if (d.ch === '[' && rest[0] === '\\' && rest[1] === '\\') return null;
+  const end = firstClose(rest, close);
+  if (end === -1) return null;
+  if (!onlySpaces(rest.slice(end + 2))) return null;
+  const content = rest.slice(0, end).replace(/^[ \t]+/, '').replace(/[ \t]+$/, '');
+  return (d.ch === '$' || content !== '') ? { oneLine: content } : null;
+}
+// Режет текст абзаца вокруг выключных пар $$…$$ и \[…\], пересекающих
+// строки: пары в одной строке остаются тексту (рисуются в строке, как
+// инлайн). Экранирования, код-спаны, автоссылки и закрытые формулы
+// съедаются целиком — их содержимое парой не считается.
+function splitDisplayParts(raw){
+  const marks = [];
+  let chunkFrom = 0;
+  let i = 0;
+  while (i < raw.length) {
+    const c = raw[i];
+    if (c === '\\' && i + 1 < raw.length) {
+      const sp = bracketSpan(raw, i);
+      if (sp && raw.slice(i + 2, sp.end - 2).indexOf('\n') !== -1) {
+        marks.push([chunkFrom, i, i + 2, sp.end - 2]);
+        chunkFrom = sp.end; i = sp.end; continue;
+      }
+      i += 2; continue;
+    }
+    if (c === '`') {
+      let rn = 0;
+      while (raw[i + rn] === '`') rn++;
+      const ce = codeSpanClose(raw, i + rn, rn);
+      i = ce !== -1 ? ce + rn : i + rn;
+      continue;
+    }
+    if (c === '<') {
+      const m = AUTOLINK_URL_RE.exec(raw.slice(i)) || AUTOLINK_MAIL_RE.exec(raw.slice(i));
+      i += m ? m[0].length : 1;
+      continue;
+    }
+    if (c === '$') {
+      let run = 0;
+      while (raw[i + run] === '$') run++;
+      if (run > 2) { i += run; continue; }
+      const sp = mathSpan(raw, i, run);
+      if (sp.kind === 'closed') {
+        const body = raw.slice(i + run, sp.end - run);
+        if (run === 2 && body.indexOf('\n') !== -1) {
+          marks.push([chunkFrom, i, i + run, sp.end - run]);
+          chunkFrom = sp.end; i = sp.end; continue;
+        }
+        i = sp.end; continue;
+      }
+      i += sp.kind === 'refused' ? run : (sp.end - i);
+      continue;
+    }
+    i++;
+  }
+  if (!marks.length) return null;
+  const parts = [];
+  for (const [tf, tt, bf, bt] of marks) {
+    parts.push({ t: 'text', from: tf, to: tt });
+    parts.push({ t: 'display', from: bf, to: bt });
+  }
+  parts.push({ t: 'text', from: chunkFrom, to: raw.length });
+  return parts;
+}
+
+
+/* ===== Формулы: лексер и парсер LaTeX (порт src/math.rs md2ansi) =====
+   Три стадии: токены → AST (Node) → раскладка. Неизвестная команда остаётся
+   как написана вместе с аргументом в скобках; битый исходник дочитывается
+   до конца и формулой становится ровно то, что удалось разобрать.
+   Unicode-таблицы верхних/нижних индексов из эталона здесь не нужны:
+   SVG ставит настоящие индексы над и под базой. */
+const MATH_TEXT_CMDS = ['text','textrm','textbf','textit','textsf','texttt','textnormal','textsc','textup','textmd','textsl','mbox','mathsf','mathtt'];
+// декларации без показа: пропускается только токен команды, их группа —
+// обычное содержимое (\displaystyle{A}=B печатает A = B)
+const MATH_SKIP_CMDS = ['notag','nonumber','allowbreak','displaystyle','textstyle','scriptstyle','scriptscriptstyle','limits','nolimits','noindent','mathstrut','qedhere','relax','nobreak','hline','boldmath','unboldmath','protect','cal','frak'];
+// команды без показа со СВОЕЙ группой: с токеном уходит и она
+const MATH_SKIP_ARG_CMDS = ['label','tag','phantom','hphantom','vphantom'];
+// у operatorname и hspace звёздочка после имени — часть записи
+function mathSupportsStar(name){ return name === 'operatorname' || name === 'hspace'; }
+const MATH_MAX_DEPTH = 64;
+
+/* --- классы атомов: ими TeX распоряжает интервалы --- */
+/* Node: {t:'sym',s,cls,lim} {t:'text',s,cls} {t:'space',k} {t:'row',ns}
+   {t:'glue',ns} {t:'scripts',base,sup,sub,limits,subFirst}
+   {t:'frac',num,den} {t:'binom',num,den} {t:'sqrt',index,rad}
+   {t:'delim',left,right,inner} {t:'table',env,rows} {t:'accent',mark,base}
+   {t:'line',over,base} */
+
+// окружения: `*` в имени на вид не влияет
+function mathEnvOf(name){
+  name = name.replace(/[*\u2217]+$/, '');
+  if (name === 'matrix' || name === 'smallmatrix') return 'matrix';
+  if (name === 'pmatrix' || name === 'psmallmatrix') return 'paren';
+  if (name === 'bmatrix') return 'bracket';
+  if (name === 'Bmatrix') return 'brace';
+  if (name === 'vmatrix') return 'vert';
+  if (name === 'Vmatrix') return 'vertvert';
+  if (name === 'cases' || name === 'dcases' || name === 'rcases') return 'cases';
+  if (name === 'align' || name === 'aligned' || name === 'alignat' || name === 'alignedat' ||
+      name === 'flalign' || name === 'split' || name === 'equation' || name === 'displaymath' || name === 'math') return 'align';
+  if (name === 'gather' || name === 'gathered' || name === 'multline') return 'gather';
+  if (name === 'eqnarray') return 'eqnarray';
+  if (name === 'array' || name === 'darray') return 'array';
+  return 'plain';
+}
+function mathEnvDelims(env){
+  if (env === 'paren') return ['(', ')'];
+  if (env === 'bracket') return ['[', ']'];
+  if (env === 'brace') return ['{', '}'];
+  if (env === 'vert') return ['|', '|'];
+  if (env === 'vertvert') return ['\u2016', '\u2016'];
+  if (env === 'cases') return ['{', null];
+  return [null, null];
+}
+function mathClassOf(n){
+  if (n.t === 'sym' || n.t === 'text') return n.cls;
+  if (n.t === 'scripts' || n.t === 'line') return mathClassOf(n.base);
+  return 'Ord';
+}
+function mathIsEmpty(n){
+  if (n.t === 'row' || n.t === 'glue') return n.ns.every(mathIsEmpty);
+  if (n.t === 'space') return n.k === 0;
+  if (n.t === 'scripts') return mathIsEmpty(n.base) && !n.sup && !n.sub;
+  return false;
+}
+function mathSym(s, cls){ return { t: 'sym', s, cls, lim: false }; }
+function mathCh(c){
+  let cls = 'Ord', text = c;
+  if (c === '+' || c === '-' || c === '*') { cls = 'Bin'; if (c === '-') text = '\u2212'; if (c === '*') text = '\u2217'; }
+  else if (c === '=' || c === '<' || c === '>' || c === ':') cls = 'Rel';
+  else if (c === ',' || c === ';') cls = 'Punct';
+  else if (c === '(' || c === '[') cls = 'Open';
+  else if (c === ')' || c === ']') cls = 'Close';
+  return mathSym(text, cls);
+}
+// чужой ограничитель в несбалансированном исходнике — как текст
+function mathStopLiteral(tok){
+  if (tok.t === 'ebrace') return mathCh('}');
+  if (tok.t === 'amp') return mathSym('&', 'Ord');
+  if (tok.t === 'newline') return { t: 'space', k: 1 };
+  if (tok.t === 'ch') return mathCh(tok.c);
+  if (tok.t === 'cmd') return tok.name === 'right' ? mathSym('\\right', 'Ord') : mathSym('\\end', 'Ord');
+  return { t: 'space', k: 0 };
+}
+function mathCollectText(nodes, out){
+  for (const n of nodes) {
+    if (n.t === 'sym' || n.t === 'text') out.push(n.s);
+    else if (n.t === 'row' || n.t === 'glue') mathCollectText(n.ns, out);
+    else if (n.t === 'scripts') mathCollectText([n.base], out);
+    else if (n.t === 'space') out.push(' '.repeat(n.k));
+  }
+}
+// имя оператора из \operatorname{…}: известные команды раскрываются
+function mathOpText(raws){
+  let out = '';
+  let i = 0;
+  while (i < raws.length) {
+    const c = raws[i];
+    if (c !== '\\') { out += c; i++; continue; }
+    const l = raws[i + 1];
+    if (l === undefined) break;
+    if (/[a-zA-Z]/.test(l)) {
+      let name = '';
+      let j = i + 1;
+      while (j < raws.length && /[a-zA-Z]/.test(raws[j])) name += raws[j++];
+      const sym = MATH_SYMBOLS[name];
+      out += sym ? sym[0] : '\\' + name;
+      i = j; continue;
+    }
+    if (l === ' ' || l === ',' || l === ';' || l === ':' || l === '>') { out += ' '; i += 2; continue; }
+    if (l === '!') { i += 2; continue; }
+    out += l; i += 2;
+  }
+  return out;
+}
+function mathDoubleStruck(n){
+  if (n.t === 'row' && n.ns.length === 1) n = n.ns[0];
+  if (n.t !== 'sym') return n;
+  const c = n.s;
+  const LETTERS = { A:'\uD835\uDD39', B:'\uD835\uDD3A', C:'\u2102', D:'\uD835\uDD3C', E:'\uD835\uDD3D', F:'\uD835\uDD3E', G:'\uD835\uDD3F', H:'\u210D', I:'\uD835\uDD40', J:'\uD835\uDD41', K:'\uD835\uDD42', L:'\uD835\uDD43', M:'\uD835\uDD44', N:'\u2115', O:'\uD835\uDD46', P:'\u2119', Q:'\u211A', R:'\u211D', S:'\uD835\uDD4A', T:'\uD835\uDD4B', U:'\uD835\uDD4C', V:'\uD835\uDD4D', W:'\uD835\uDD4E', X:'\uD835\uDD4F', Y:'\uD835\uDD50', Z:'\u2124', h:'\uD835\uDD59', k:'\uD835\uDD5C' };
+  let text = null;
+  if (LETTERS[c]) text = LETTERS[c];
+  else if (c.length === 1 && c >= '0' && c <= '9') text = String.fromCodePoint(0x1D7D8 + (c.charCodeAt(0) - 48));
+  return text ? mathSym(text, n.cls) : n;
+}
+function mathNegate(n){
+  if (n.t !== 'sym') return n;
+  const NEG = { '=':'\u2260', '\u2208':'\u2209', '\u2282':'\u2284', '\u2286':'\u2288', '\u2264':'\u2270', '\u2265':'\u2271', '\u2261':'\u2262', '\u223C':'\u2241', '\u2243':'\u2244', '\u2248':'\u2249', '\u2223':'\u2224', '\u2225':'\u2226', '\u2192':'\u219B' };
+  const neg = NEG[n.s];
+  return neg ? mathSym(neg, n.cls) : mathSym(n.s + '\u0338', n.cls);
+}
+
+/* --- лексер: токены с признаком «перед токеном был пробел» --- */
+// tok: {t:'cmd',name} {t:'ch',c} {t:'text',s} {t:'optext',s} {t:'brace'}
+// {t:'ebrace'} {t:'sup'} {t:'sub'} {t:'amp'} {t:'newline'}
+function mathTokenize(src){
+  const items = [], spaced = [], froms = [], tos = [];
+  const n = src.length;
+  let i = 0;
+  let ws = false;
+  const eatGroup = () => {
+    // аргумент команды как сырой текст: {…} с вложенностью или один символ
+    while (i < n && /[\s]/.test(src[i])) i++;
+    if (src[i] !== '{') return i < n ? src[i++] : '';
+    i++;
+    let depth = 1, out = '';
+    while (i < n) {
+      const c = src[i];
+      if (c === '\\') { out += c + (src[i + 1] || ''); i += 2; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) { i++; break; } }
+      out += c; i++;
+    }
+    return out;
+  };
+  while (i < n) {
+    const start = i;
+    const c = src[i++];
+    let tok = null;
+    if (c === '\\') {
+      const l = src[i];
+      if (l === undefined) break;
+      i++;
+      if (l === '\\') {
+        if (src[i] === '*') i++;
+        tok = { t: 'newline' };
+      } else if (/[a-zA-Z]/.test(l)) {
+        let name = l;
+        while (i < n && /[a-zA-Z]/.test(src[i])) name += src[i++];
+        if (src[i] === '*' && mathSupportsStar(name)) i++;
+        if (name === 'operatorname') tok = { t: 'optext', s: eatGroup() };
+        else if (MATH_TEXT_CMDS.includes(name)) tok = { t: 'text', s: eatGroup() };
+        else if (name === 'cr') tok = { t: 'newline' };
+        else if (MATH_SKIP_ARG_CMDS.includes(name)) {
+          if (src[i] === '{') eatGroup();
+        } else if (MATH_SKIP_CMDS.includes(name)) {
+          // декларация: только токен команды, группа остаётся содержимым
+        } else tok = { t: 'cmd', name };
+      } else tok = { t: 'cmd', name: l };
+    } else if (c === '%') {
+      while (i < n && src[i] !== '\n') i++;
+    } else if (c === '{') tok = { t: 'brace' };
+    else if (c === '}') tok = { t: 'ebrace' };
+    else if (c === '^') tok = { t: 'sup' };
+    else if (c === '_') tok = { t: 'sub' };
+    else if (c === '&') tok = { t: 'amp' };
+    else if (c === '~') tok = { t: 'cmd', name: ' ' };
+    else if (/\s/.test(c)) ws = true;
+    else tok = { t: 'ch', c };
+    if (tok) { items.push(tok); spaced.push(ws); froms.push(start); tos.push(i); ws = false; }
+  }
+  return { items, spaced, froms, tos };
+}
+
+/* --- парсер: рекурсивный спуск --- */
+function MathParser(src){
+  this.toks = mathTokenize(src);
+  this.src = src;
+  this.pos = 0;
+  this.depth = 0;
+  this.begins = 0;
+}
+MathParser.prototype.peek = function(){ return this.toks.items[this.pos]; };
+MathParser.prototype.next = function(){ return this.toks.items[this.pos++]; };
+MathParser.prototype.isStop = function(t, stop){
+  if (t.t === 'ebrace') return stop === 'brace' || stop === 'envbrace';
+  if (t.t === 'ch' && t.c === ']') return stop === 'bracket';
+  if (t.t === 'cmd' && (t.name === 'right' || (t.name === 'end' && stop === 'env'))) return stop === 'right' || stop === 'env';
+  if ((t.t === 'amp' || t.t === 'newline') && (stop === 'env' || stop === 'envbrace')) return true;
+  return false;
+};
+MathParser.prototype.isAnyStop = function(t){
+  return t.t === 'ebrace' || t.t === 'amp' || t.t === 'newline' || (t.t === 'ch' && t.c === ']') ||
+    (t.t === 'cmd' && (t.name === 'right' || t.name === 'end'));
+};
+MathParser.prototype.eat = function(t){
+  const p = this.peek();
+  if (p && p.t === t.t && (t.t !== 'cmd' || p.name === t.name) && (t.t !== 'ch' || p.c === t.c)) { this.pos++; return true; }
+  return false;
+};
+// узлы до ограничителя stop (сам остаётся в потоке)
+MathParser.prototype.list = function(stop){
+  const nodes = [];
+  while (true) {
+    const t = this.peek();
+    if (!t) break;
+    if (this.isStop(t, stop)) break;
+    // чужой ограничитель (несбалансированный исходник) — литерал
+    if (this.isAnyStop(t)) { nodes.push(mathStopLiteral(this.next())); continue; }
+    // {a \over b}: накопленное — числитель, знаменатель — до ограничителя
+    // ТЕКУЩЕЙ группы: {1 \over x+1} — дробь 1/(x+1), а +1 не остаётся снаружи
+    if (t.t === 'cmd' && (t.name === 'over' || t.name === 'atop' || t.name === 'choose')) {
+      const binom = t.name === 'choose';
+      this.pos++;
+      const den = { t: 'row', ns: this.list(stop) };
+      const num = { t: 'row', ns: nodes.splice(0, nodes.length) };
+      nodes.push(binom ? { t: 'binom', num, den } : { t: 'frac', num, den });
+      continue;
+    }
+    const at = this.pos;
+    const n = this.atom();
+    if (!mathIsEmpty(n)) {
+      // вокруг прямого текста пробелы исходника сохраняются — но пунктуация
+      // прилипает к соседу, как в тексте: «0, то»
+      const punct = s => ',.;:)?!'.includes(s[0]);
+      const last = nodes[nodes.length - 1];
+      let own = true;
+      if (n.t === 'space' || (last && last.t === 'space')) own = false;
+      else if (n.t === 'text' && (/^\s/.test(n.s) || punct(n.s))) own = false;
+      else if (last && last.t === 'text' && (/\s$/.test(last.s) || last.s.endsWith('('))) own = false;
+      if (this.toks.spaced[at] && own && (n.t === 'text' || (last && last.t === 'text')))
+        nodes.push({ t: 'space', k: 1 });
+      nodes.push(n);
+    }
+  }
+  return nodes;
+};
+// один атом с индексами и штрихами
+MathParser.prototype.atom = function(){
+  const p = this.peek();
+  let base;
+  if (p && p.t === 'ch' && p.c >= '0' && p.c <= '9') {
+    let text = this.next().c;
+    while (true) {
+      const d = this.peek();
+      if (!d || d.t !== 'ch' || d.c < '0' || d.c > '9') break;
+      text += this.next().c;
+    }
+    base = mathSym(text, 'Ord');
+  } else if (p && (p.t === 'sup' || p.t === 'sub')) {
+    base = { t: 'row', ns: [] }; // индекс без базы: как в TeX, пустая {}
+  } else if (p) {
+    base = this.atomBase(this.next());
+  } else base = { t: 'row', ns: [] };
+  return this.scripts(base);
+};
+MathParser.prototype.atomBase = function(t){
+  if (t.t === 'ch') return mathCh(t.c);
+  if (t.t === 'brace') {
+    this.depth++;
+    let ns;
+    if (this.depth <= MATH_MAX_DEPTH) { ns = this.list('brace'); this.eat({ t: 'ebrace' }); }
+    else ns = [mathSym('{', 'Ord')];
+    this.depth--;
+    return { t: 'row', ns };
+  }
+  if (t.t === 'text') return { t: 'text', s: t.s, cls: 'Ord' };
+  if (t.t === 'optext') return { t: 'text', s: mathOpText(t.s), cls: 'Op' };
+  if (t.t === 'cmd') return this.command(t.name);
+  return mathStopLiteral(t);
+};
+MathParser.prototype.arg = function(){
+  const t = this.next();
+  return t ? this.atomBase(t) : { t: 'row', ns: [] };
+};
+MathParser.prototype.scriptsNode = function(base, sup, sub, limits, subFirst){
+  return { t: 'scripts', base, sup: sup || null, sub: sub || null, limits, subFirst };
+};
+// индексы и штрихи после атома: x_i^2, f''
+MathParser.prototype.scripts = function(base){
+  let sup = null, sub = null, subFirst = false, primes = 0;
+  while (true) {
+    const t = this.peek();
+    if (!t) break;
+    if (t.t === 'sup' && !sup) { this.pos++; sup = this.arg(); }
+    else if (t.t === 'sub' && !sub) { subFirst = !sup; this.pos++; sub = this.arg(); }
+    else if (t.t === 'ch' && t.c === "'") { while (this.peek() && this.peek().t === 'ch' && this.peek().c === "'") { primes++; this.pos++; } }
+    else break;
+  }
+  let node = base;
+  if (sup || sub) {
+    const limits = (base.t === 'sym' && base.lim) || base.t === 'line';
+    node = this.scriptsNode(base, sup, sub, limits, subFirst);
+  }
+  // ′ и ″; тройной штрих — три одиночных, как в TeX
+  let marks = '';
+  if (primes === 3) marks = '\u2032\u2032\u2032';
+  else {
+    while (primes >= 2) { marks += '\u2033'; primes -= 2; }
+    if (primes === 1) marks += '\u2032';
+  }
+  if (marks) {
+    if (node.t === 'sym') node = mathSym(node.s + marks, node.cls);
+    else node = { t: 'glue', ns: [node, mathSym(marks, 'Ord')] };
+  }
+  return node;
+};
+// разделитель после \left / \right
+MathParser.prototype.delim = function(){
+  const t = this.next();
+  if (!t) return null;
+  if (t.t === 'ch') {
+    return { '.':null, '(': '(', '[': '[', ')': ')', ']': ']', '|': '|', '/': '/', '<': '<', '>': '>' }[t.c] || null;
+  }
+  if (t.t === 'cmd') {
+    const map = { '{': '{', '}': '}', '|': '\u2016', langle: '\u27E8', rangle: '\u27E9',
+      lfloor: '\u230A', rfloor: '\u230B', lceil: '\u2308', rceil: '\u2309',
+      vert: '|', lvert: '|', rvert: '|', Vert: '\u2016', lVert: '\u2016', rVert: '\u2016',
+      lbrace: '{', rbrace: '}', backslash: '\\', '/': '/' };
+    return map[t.name] !== undefined ? map[t.name] : null;
+  }
+  return null;
+};
+MathParser.prototype.envName = function(){
+  if (!this.eat({ t: 'brace' })) return '';
+  const ns = this.list('brace');
+  this.eat({ t: 'ebrace' });
+  const parts = [];
+  mathCollectText(ns, parts);
+  return parts.join('');
+};
+// таблица до конца потока или до ограничителя: & — клетки, \\ — строки
+MathParser.prototype.grid = function(stop){ return this.gridWith(stop || 'env'); };
+MathParser.prototype.gridWith = function(stop){
+  const rows = [];
+  let row = [], cell = [];
+  const stray = tok => {
+    // висячий \end{…} или \right вне окружения — литерал как написан
+    if (tok.t === 'cmd' && tok.name === 'end') this.envName();
+    const k = this.pos - 1;
+    cell.push(mathSym(this.src.slice(this.toks.froms[k], this.toks.tos[k]), 'Ord'));
+    this.spaced(cell);
+  };
+  while (true) {
+    // вне окружения \end и \right — чужие: литерал в текущей клетке
+    const p = this.peek();
+    if (this.begins === 0 && p && p.t === 'cmd' && (p.name === 'end' || p.name === 'right')) {
+      this.pos++;
+      stray(p);
+      continue;
+    }
+    cell = cell.concat(this.list(stop));
+    const t = this.next();
+    if (!t) break;
+    if (t.t === 'amp') { row.push(cell.splice(0, cell.length)); continue; }
+    if (t.t === 'newline') { row.push(cell.splice(0, cell.length)); rows.push(row.splice(0, row.length)); continue; }
+    if (t.t === 'cmd' && t.name === 'end' && this.begins > 0) { this.envName(); continue; }
+    if (t.t === 'cmd' && (t.name === 'end' || t.name === 'right')) { stray(t); continue; }
+    break;
+  }
+  row.push(cell);
+  rows.push(row);
+  // висячий \\ перед концом не даёт пустой строки
+  while (rows.length && rows[rows.length - 1].every(c => c.length === 0)) rows.pop();
+  return rows;
+};
+MathParser.prototype.spaced = function(cell){
+  if (this.toks.spaced[this.pos]) cell.push({ t: 'space', k: 1 });
+};
+MathParser.prototype.rawAt = function(k){
+  return this.src[this.src.length - 1] && '' ; // replaced below
+};
+MathParser.prototype.command = function(name){
+  switch (name) {
+    case 'frac': case 'dfrac': case 'tfrac': case 'cfrac': {
+      const a = this.arg(), b = this.arg();
+      return { t: 'frac', num: a, den: b };
+    }
+    case 'binom': case 'dbinom': case 'tbinom': {
+      const a = this.arg(), b = this.arg();
+      return { t: 'binom', num: a, den: b };
+    }
+    case 'sqrt': {
+      let index = null;
+      if (this.eat({ t: 'ch', c: '[' })) { index = { t: 'row', ns: this.list('bracket') }; this.eat({ t: 'ch', c: ']' }); }
+      return { t: 'sqrt', index, rad: this.arg() };
+    }
+    case 'left': {
+      const left = this.delim();
+      const inner = { t: 'row', ns: this.list('right') };
+      const right = this.eat({ t: 'cmd', name: 'right' }) ? this.delim() : null;
+      return { t: 'delim', left, right, inner };
+    }
+    case 'begin': {
+      const envName = this.envName();
+      // спецификация колонок у array и alignat — пропускается
+      if ((envName === 'array' || envName === 'alignat' || envName === 'alignedat' || envName === 'darray' || envName === 'dalignat') && this.eat({ t: 'brace' })) {
+        this.list('brace');
+        this.eat({ t: 'ebrace' });
+      }
+      this.depth++;
+      this.begins++;
+      const rows = this.depth <= MATH_MAX_DEPTH ? this.gridWith('env') : [];
+      this.begins--;
+      this.depth--;
+      return { t: 'table', env: mathEnvOf(envName), rows };
+    }
+    case 'hat': case 'widehat': return { t: 'accent', mark: '\u0302', base: this.arg() };
+    case 'overleftarrow': return { t: 'accent', mark: '\u20D6', base: this.arg() };
+    case 'overrightarrow': case 'vec': return { t: 'accent', mark: '\u20D7', base: this.arg() };
+    case 'overleftrightarrow': return { t: 'accent', mark: '\u20E1', base: this.arg() };
+    case 'bar': return { t: 'accent', mark: '\u0304', base: this.arg() };
+    case 'tilde': case 'widetilde': return { t: 'accent', mark: '\u0303', base: this.arg() };
+    case 'dot': return { t: 'accent', mark: '\u0307', base: this.arg() };
+    case 'ddot': return { t: 'accent', mark: '\u0308', base: this.arg() };
+    case 'acute': return { t: 'accent', mark: '\u0301', base: this.arg() };
+    case 'grave': return { t: 'accent', mark: '\u0300', base: this.arg() };
+    case 'breve': return { t: 'accent', mark: '\u0306', base: this.arg() };
+    case 'check': return { t: 'accent', mark: '\u030C', base: this.arg() };
+    case 'mathring': return { t: 'accent', mark: '\u030A', base: this.arg() };
+    case 'overline': return { t: 'line', over: true, base: this.arg() };
+    case 'underline': return { t: 'line', over: false, base: this.arg() };
+    case 'mathbb': return mathDoubleStruck(this.arg());
+    // начертания: аргумент как математика
+    case 'mathcal': case 'mathscr': case 'mathfrak': case 'bm': case 'boldsymbol': case 'pmb':
+    case 'mathnormal': case 'mathrm': case 'mathit': case 'mathbf':
+      return this.arg();
+    case 'stackrel': case 'overset': case 'underset': {
+      const first = this.arg();
+      const base = this.arg();
+      return name === 'underset'
+        ? this.scriptsNode(base, null, first, true, false)
+        : this.scriptsNode(base, first, null, true, false);
+    }
+    case 'underbrace': case 'overbrace':
+      return { t: 'line', over: name === 'overbrace', base: this.arg() };
+    case 'bmod': return { t: 'text', s: 'mod', cls: 'Bin' };
+    case 'pmod': case 'mod': {
+      const m = [];
+      mathCollectText([this.arg()], m);
+      const body = name === 'pmod' ? '(mod ' + m.join('') + ')' : 'mod ' + m.join('');
+      return { t: 'glue', ns: [{ t: 'space', k: 1 }, mathSym(body, 'Ord')] };
+    }
+    case 'ref': { const r = []; mathCollectText([this.arg()], r); return { t: 'text', s: r.join(''), cls: 'Ord' }; }
+    case 'eqref': { const r = []; mathCollectText([this.arg()], r); return { t: 'text', s: '(' + r.join('') + ')', cls: 'Ord' }; }
+    case 'not': return mathNegate(this.atom());
+    case 'substack': {
+      let rows = [];
+      if (this.eat({ t: 'brace' })) {
+        this.depth++;
+        if (this.depth <= MATH_MAX_DEPTH) rows = this.gridWith('envbrace');
+        this.depth--;
+      }
+      return { t: 'table', env: 'substack', rows };
+    }
+    // интервалы: тонкие в терминале — пробел одной клетки
+    case ',': case ':': case ';': case '>': case ' ': case '~': case 'thinspace': case 'medspace':
+    case 'thickspace': case 'enspace': case 'nobreakspace':
+      return { t: 'space', k: 1 };
+    case 'hspace': case 'hfill': case 'hrulefill': case 'dotfill':
+      if (name === 'hspace') this.arg();
+      return { t: 'space', k: 1 };
+    case 'vspace': this.arg(); return { t: 'space', k: 0 };
+    // коробка вокруг и выравнивание ничего не меняют
+    case 'ensuremath': case 'smash': case 'vcenter': case 'boxed': case 'fbox':
+      return this.arg();
+    // ограничители одной командой
+    case 'floor': case 'ceil': case 'abs': case 'norm': {
+      const inner = this.arg();
+      const d = name === 'floor' ? ['\u230A', '\u230B'] : name === 'ceil' ? ['\u2308', '\u2309'] : name === 'norm' ? ['\u2016', '\u2016'] : ['|', '|'];
+      return { t: 'delim', left: d[0], right: d[1], inner };
+    }
+    // команды размера перед ограничителем: сам ограничитель
+    case 'big': case 'Big': case 'bigg': case 'Bigg': case 'bigl': case 'Bigl': case 'biggl': case 'Biggl':
+    case 'bigr': case 'Bigr': case 'biggr': case 'Biggr': case 'bigm': case 'Bigm': case 'biggm': case 'Biggm':
+    case 'middle': {
+      const lastCh = name[name.length - 1];
+      const cls = lastCh === 'l' ? 'Open' : lastCh === 'r' ? 'Close' : 'Ord';
+      const d = this.delim();
+      return d ? mathSym(d, cls) : { t: 'space', k: 0 };
+    }
+    // помеченные стрелки: подпись снизу в [], сверху в {}
+    case 'xleftarrow': case 'xrightarrow': {
+      let sub = null;
+      if (this.eat({ t: 'ch', c: '[' })) { sub = { t: 'row', ns: this.list('bracket') }; this.eat({ t: 'ch', c: ']' }); }
+      const sup = this.arg();
+      const base = mathSym(name === 'xleftarrow' ? '\u2190' : '\u2192', 'Rel');
+      return this.scriptsNode(base, sup, sub, true, false);
+    }
+    case 'newline': return { t: 'glue', ns: [] };
+    case '!': case 'negthinspace': case 'negmedspace': case 'negthickspace':
+      return { t: 'space', k: 0 };
+    case 'quad': return { t: 'space', k: 2 };
+    case 'qquad': return { t: 'space', k: 4 };
+    default: {
+      const sym = MATH_SYMBOLS[name];
+      if (sym) return { t: 'sym', s: sym[0], cls: sym[1] === 'OpLim' ? 'Op' : sym[1], lim: sym[1] === 'OpLim' };
+      // \% \& \# \_ — сам символ; неизвестная команда — как написана, вместе
+      // с аргументом в скобках, если он есть
+      if (!/[a-zA-Z]/.test(name)) return mathSym(name, 'Ord');
+      let rawTxt = '\\' + name + this.rawArgs();
+      return { t: 'text', s: rawTxt, cls: 'Ord' };
+    }
+  }
+};
+// аргументы неизвестной команды как написаны: {…} и […] подряд
+MathParser.prototype.rawArgs = function(){
+  let out = '';
+  while (true) {
+    const p = this.peek();
+    let close;
+    if (p && p.t === 'brace') close = 'ebrace';
+    else if (p && p.t === 'ch' && p.c === '[') close = 'ch]';
+    else return out;
+    // ищем парную скобку в потоке
+    let depth = 0, end = -1;
+    for (let k = this.pos; k < this.toks.items.length; k++) {
+      const t = this.toks.items[k];
+      if (close === 'ebrace') {
+        if (t.t === 'brace') depth++;
+        else if (t.t === 'ebrace') { depth--; if (depth === 0) { end = k; break; } }
+      } else if (t.t === 'ch' && t.c === ']') { end = k; break; }
+    }
+    if (end === -1) return out;
+    // текст срезкой исходника: от открывающего токена до закрывающего
+    out += this.src.slice(this.toks.froms[this.pos], this.toks.tos[end]);
+    this.pos = end + 1;
+  }
+};
+// разбор формулы целиком: строки — клетки — узлы
+function mathParse(src){
+  const p = new MathParser(src);
+  return p.gridWith('env');
+}
+
+const MATH_SYMBOLS = {
+"alpha":["\u03b1","Ord"], "beta":["\u03b2","Ord"], "gamma":["\u03b3","Ord"],
+"delta":["\u03b4","Ord"], "epsilon":["\u03f5","Ord"], "varepsilon":["\u03b5","Ord"],
+"zeta":["\u03b6","Ord"], "eta":["\u03b7","Ord"], "theta":["\u03b8","Ord"],
+"vartheta":["\u03d1","Ord"], "iota":["\u03b9","Ord"], "kappa":["\u03ba","Ord"],
+"varkappa":["\u03f0","Ord"], "lambda":["\u03bb","Ord"], "mu":["\u03bc","Ord"],
+"nu":["\u03bd","Ord"], "xi":["\u03be","Ord"], "pi":["\u03c0","Ord"],
+"varpi":["\u03d6","Ord"], "rho":["\u03c1","Ord"], "varrho":["\u03f1","Ord"],
+"sigma":["\u03c3","Ord"], "varsigma":["\u03c2","Ord"], "tau":["\u03c4","Ord"],
+"upsilon":["\u03c5","Ord"], "phi":["\u03d5","Ord"], "varphi":["\u03c6","Ord"],
+"chi":["\u03c7","Ord"], "psi":["\u03c8","Ord"], "omega":["\u03c9","Ord"],
+"digamma":["\u03dd","Ord"], "Gamma":["\u0393","Ord"], "Delta":["\u0394","Ord"],
+"Theta":["\u0398","Ord"], "Lambda":["\u039b","Ord"], "Xi":["\u039e","Ord"],
+"Pi":["\u03a0","Ord"], "Sigma":["\u03a3","Ord"], "Upsilon":["\u03a5","Ord"],
+"Phi":["\u03a6","Ord"], "Psi":["\u03a8","Ord"], "Omega":["\u03a9","Ord"],
+"sum":["\u2211","OpLim"], "prod":["\u220f","OpLim"], "coprod":["\u2210","OpLim"],
+"bigcup":["\u22c3","OpLim"], "bigcap":["\u22c2","OpLim"], "bigoplus":["\u2a01","OpLim"],
+"bigotimes":["\u2a02","OpLim"], "bigodot":["\u2a00","OpLim"], "biguplus":["\u2a04","OpLim"],
+"bigsqcup":["\u2a06","OpLim"], "bigvee":["\u22c1","OpLim"], "bigwedge":["\u22c0","OpLim"],
+"smallint":["\u222b","Op"], "intop":["\u222b","OpLim"], "iint":["\u222c","Op"],
+"iiint":["\u222d","Op"], "oint":["\u222e","Op"], "oiint":["\u222f","Op"],
+"oiiint":["\u2230","Op"], "sin":["sin","Op"], "cos":["cos","Op"],
+"tan":["tan","Op"], "cot":["cot","Op"], "sec":["sec","Op"],
+"csc":["csc","Op"], "arcsin":["arcsin","Op"], "arccos":["arccos","Op"],
+"arctan":["arctan","Op"], "sinh":["sinh","Op"], "cosh":["cosh","Op"],
+"tanh":["tanh","Op"], "coth":["coth","Op"], "log":["log","Op"],
+"ln":["ln","Op"], "lg":["lg","Op"], "exp":["exp","Op"],
+"det":["det","OpLim"], "sgn":["sgn","Op"], "dim":["dim","Op"],
+"ker":["ker","Op"], "deg":["deg","Op"], "gcd":["gcd","OpLim"],
+"lcm":["lcm","Op"], "hom":["hom","Op"], "arg":["arg","Op"],
+"Pr":["Pr","OpLim"], "lim":["lim","OpLim"], "limsup":["lim sup","OpLim"],
+"liminf":["lim inf","OpLim"], "max":["max","OpLim"], "min":["min","OpLim"],
+"sup":["sup","OpLim"], "inf":["inf","OpLim"], "argmax":["arg max","OpLim"],
+"argmin":["arg min","OpLim"], "pm":["\u00b1","Bin"], "mp":["\u2213","Bin"],
+"times":["\u00d7","Bin"], "div":["\u00f7","Bin"], "ast":["\u2217","Bin"],
+"star":["\u22c6","Bin"], "circ":["\u2218","Bin"], "bullet":["\u2022","Bin"],
+"cdot":["\u00b7","Bin"], "cap":["\u2229","Bin"], "cup":["\u222a","Bin"],
+"uplus":["\u228e","Bin"], "sqcap":["\u2293","Bin"], "sqcup":["\u2294","Bin"],
+"lor":["\u2228","Bin"], "land":["\u2227","Bin"], "smallsetminus":["\u2216","Bin"],
+"wr":["\u2240","Bin"], "diamond":["\u22c4","Bin"], "varbigtriangleup":["\u25b3","Bin"],
+"varbigtriangledown":["\u25bd","Bin"], "triangleleft":["\u25c3","Bin"], "triangleright":["\u25b9","Bin"],
+"lhd":["\u22b2","Bin"], "rhd":["\u22b3","Bin"], "vartriangleleft":["\u22b2","Bin"],
+"vartriangleright":["\u22b3","Bin"], "boxplus":["\u229e","Bin"], "boxminus":["\u229f","Bin"],
+"boxtimes":["\u22a0","Bin"], "boxdot":["\u22a1","Bin"], "circledast":["\u229b","Bin"],
+"circledcirc":["\u229a","Bin"], "oplus":["\u2295","Bin"], "ominus":["\u2296","Bin"],
+"otimes":["\u2297","Bin"], "oslash":["\u2298","Bin"], "odot":["\u2299","Bin"],
+"bigcirc":["\u25cb","Bin"], "dagger":["\u2020","Bin"], "ddagger":["\u2021","Bin"],
+"amalg":["\u2a3f","Bin"], "*":["\u2217","Bin"], "owns":["\u220b","Rel"],
+"sqsubset":["\u228f","Rel"], "sqsupset":["\u2290","Rel"], "Doteq":["\u2252","Rel"],
+"leadsto":["\u21dd","Rel"], "longleftrightarrow":["\u27f7","Rel"], "nleftrightarrow":["\u21ae","Rel"],
+"rightsquigarrow":["\u219d","Rel"], "leftrightsquigarrow":["\u21ad","Rel"], "twoheadrightarrow":["\u21a0","Rel"],
+"dashrightarrow":["\u21e2","Rel"], "dashleftarrow":["\u21e0","Rel"], "multimap":["\u22b8","Rel"],
+"restriction":["\u21be","Rel"], "upharpoonleft":["\u21bf","Rel"], "downharpoonright":["\u21c2","Rel"],
+"downharpoonleft":["\u21c3","Rel"], "unlhd":["\u22b4","Rel"], "unrhd":["\u22b5","Rel"],
+"leqslant":["\u2264","Rel"], "geqslant":["\u2265","Rel"], "ne":["\u2260","Rel"],
+"equiv":["\u2261","Rel"], "sim":["\u223c","Rel"], "simeq":["\u2243","Rel"],
+"approx":["\u2248","Rel"], "cong":["\u2245","Rel"], "propto":["\u221d","Rel"],
+"ll":["\u226a","Rel"], "gg":["\u226b","Rel"], "subset":["\u2282","Rel"],
+"supset":["\u2283","Rel"], "subseteq":["\u2286","Rel"], "supseteq":["\u2287","Rel"],
+"subsetneq":["\u228a","Rel"], "supsetneq":["\u228b","Rel"], "in":["\u2208","Rel"],
+"ni":["\u220b","Rel"], "notin":["\u2209","Rel"], "prec":["\u227a","Rel"],
+"succ":["\u227b","Rel"], "preceq":["\u2aaf","Rel"], "succeq":["\u2ab0","Rel"],
+"parallel":["\u2225","Rel"], "bot":["\u22a5","Rel"], "mid":["\u2223","Rel"],
+"nmid":["\u2224","Rel"], "vDash":["\u22a8","Rel"], "vdash":["\u22a2","Rel"],
+"dashv":["\u22a3","Rel"], "asymp":["\u224d","Rel"], "doteq":["\u2250","Rel"],
+"triangleq":["\u225c","Rel"], "leqq":["\u2266","Rel"], "geqq":["\u2267","Rel"],
+"lneq":["\u2268","Rel"], "gneq":["\u2269","Rel"], "nless":["\u226e","Rel"],
+"ngtr":["\u226f","Rel"], "nleq":["\u2270","Rel"], "ngeq":["\u2271","Rel"],
+"nsubseteq":["\u2288","Rel"], "nsupseteq":["\u2289","Rel"], "sqsubseteq":["\u2291","Rel"],
+"sqsupseteq":["\u2292","Rel"], "smile":["\u2323","Rel"], "frown":["\u2322","Rel"],
+"Join":["\u22c8","Rel"], "lesssim":["\u2272","Rel"], "gtrsim":["\u2273","Rel"],
+"lesseqgtr":["\u2276","Rel"], "gtreqless":["\u2277","Rel"], "therefore":["\u2234","Rel"],
+"because":["\u2235","Rel"], "varpropto":["\u221d","Rel"], "longrightarrow":["\u2192","Rel"],
+"longleftarrow":["\u2190","Rel"], "mapsto":["\u21a6","Rel"], "longmapsto":["\u27fc","Rel"],
+"hookrightarrow":["\u21aa","Rel"], "hookleftarrow":["\u21a9","Rel"], "leftrightarrow":["\u2194","Rel"],
+"iff":["\u21d4","Rel"], "implies":["\u21d2","Rel"], "impliedby":["\u21d0","Rel"],
+"uparrow":["\u2191","Rel"], "downarrow":["\u2193","Rel"], "updownarrow":["\u2195","Rel"],
+"Uparrow":["\u21d1","Rel"], "Downarrow":["\u21d3","Rel"], "Updownarrow":["\u21d5","Rel"],
+"nearrow":["\u2197","Rel"], "searrow":["\u2198","Rel"], "swarrow":["\u2199","Rel"],
+"nwarrow":["\u2196","Rel"], "rightharpoonup":["\u21c0","Rel"], "rightharpoondown":["\u21c1","Rel"],
+"leftharpoonup":["\u21bc","Rel"], "leftharpoondown":["\u21bd","Rel"], "rightleftharpoons":["\u21cc","Rel"],
+"surd":["\u221a","Ord"], "infty":["\u221e","Ord"], "partial":["\u2202","Ord"],
+"nabla":["\u2207","Ord"], "hbar":["\u210f","Ord"], "imath":["\u0131","Ord"],
+"jmath":["\u0237","Ord"], "ell":["\u2113","Ord"], "Re":["\u211c","Ord"],
+"Im":["\u2111","Ord"], "aleph":["\u2135","Ord"], "beth":["\u2136","Ord"],
+"gimel":["\u2137","Ord"], "daleth":["\u2138","Ord"], "wp":["\u2118","Ord"],
+"prime":["\u2032","Ord"], "dprime":["\u2033","Ord"], "tprime":["\u2034","Ord"],
+"backprime":["\u2035","Ord"], "backdprime":["\u2036","Ord"], "backtrprime":["\u2037","Ord"],
+"vanothing":["\u2205","Ord"], "circledR":["\u00ae","Ord"], "forall":["\u2200","Ord"],
+"exists":["\u2203","Ord"], "nexists":["\u2204","Ord"], "lnot":["\u00ac","Ord"],
+"top":["\u22a4","Ord"], "angle":["\u2220","Ord"], "measuredangle":["\u2221","Ord"],
+"triangle":["\u25b3","Ord"], "Box":["\u25a1","Ord"], "blacksquare":["\u25a0","Ord"],
+"blacktriangle":["\u25b2","Ord"], "blacktriangledown":["\u25bc","Ord"], "lozenge":["\u25ca","Ord"],
+"Diamond":["\u25c7","Ord"], "diamondsuit":["\u2662","Ord"], "clubsuit":["\u2663","Ord"],
+"heartsuit":["\u2665","Ord"], "spadesuit":["\u2660","Ord"], "flat":["\u266d","Ord"],
+"natural":["\u266e","Ord"], "sharp":["\u266f","Ord"], "S":["\u00a7","Ord"],
+"P":["\u00b6","Ord"], "copyright":["\u00a9","Ord"], "pounds":["\u00a3","Ord"],
+"euro":["\u20ac","Ord"], "yen":["\u00a5","Ord"], "checkmark":["\u2713","Ord"],
+"textbackslash":["\\\\","Ord"], "mathdollar":["$","Ord"], "mathsection":["\u00a7","Ord"],
+"mathparagraph":["\u00b6","Ord"], "mathsterling":["\u00a3","Ord"], "mathunderscore":["_","Ord"],
+"degree":["\u00b0","Ord"], "complement":["\u2201","Ord"], "mho":["\u2127","Ord"],
+"dotsi":["\u22ef","Ord"], "dotso":["\u2026","Ord"], "vdots":["\u22ee","Ord"],
+"ddots":["\u22f1","Ord"], "iddots":["\u22f0","Ord"], "langle":["\u27e8","Open"],
+"rangle":["\u27e9","Close"], "lceil":["\u2308","Open"], "rceil":["\u2309","Close"],
+"lfloor":["\u230a","Open"], "rfloor":["\u230b","Close"], "{":["{","Open"],
+"}":["}","Close"], "|":["\u2016","Ord"], "vert":["|","Ord"],
+"Vert":["\u2016","Ord"], "lbrace":["{","Open"], "rbrace":["}","Close"],
+"lbrack":["[","Open"], "rbrack":["]","Close"], "colon":[":","Punct"],
+};
+
+
+/* ===== Формулы: раскладка AST → SVG =====
+   Бокс — {w, asc, desc, ops}: широта/подъём/спуск в пикселях и список
+   операций в координатах «x от левого края, y от базовой линии (вверх —
+   минус)». Алгоритм композиции — порт compose/hcat из эталона, но вместо
+   символьных клеток — реальные метрики текста, а вместо ASCII-артиллерии
+   (ступенчатые корни, тройки глифов скобок) — настоящие линии и пути. */
+const MATH_SVG_NS = 'http://www.w3.org/2000/svg';
+// в тестах метрики подменяются: MdEditor._setMathMeasurer(fn)
+let mathMeasurer = null;
+function mathMeasure(s, italic, size){
+  if (mathMeasurer) return mathMeasurer(s, italic, size);
+  if (!mathMeasure.ctx) {
+    const cv = document.createElement('canvas');
+    mathMeasure.ctx = cv.getContext('2d');
+  }
+  const ctx = mathMeasure.ctx;
+  ctx.font = (italic ? 'italic ' : 'normal ') + size + 'px ' + MATH_FONT_FAMILY;
+  const m = ctx.measureText(s);
+  let asc = m.actualBoundingBoxAscent, desc = m.actualBoundingBoxDescent;
+  if (!Number.isFinite(asc) || asc <= 0) asc = size * 0.68;
+  if (!Number.isFinite(desc) || desc < 0) desc = size * 0.22;
+  return { w: m.width, asc, desc };
+}
+const MATH_FONT_FAMILY = "Georgia, 'Times New Roman', serif";
+// одиночная латинская буква или строчная греческая — курсив, как в TeX
+function mathIsVariable(s){
+  return /^([a-zA-Z]|[\u0391-\u03C9\u03D1\u03D5\u03D6\u03F0-\u03F5])$/u.test(s) &&
+    !/[\u0391-\u03A9]/.test(s);
+}
+function bxText(s, italic, size){
+  const m = mathMeasure(s, italic, size);
+  return { w: m.w, asc: m.asc, desc: m.desc, ops: [{ op: 't', s, x: 0, y: 0, it: italic, size }] };
+}
+function bxCompose(parts){
+  let top = Infinity, bottom = -Infinity, w = 0;
+  for (const { b, dx, dy } of parts) {
+    if (dy - b.asc < top) top = dy - b.asc;
+    if (dy + b.desc > bottom) bottom = dy + b.desc;
+    if (dx + b.w > w) w = dx + b.w;
+  }
+  if (top === Infinity) top = 0;
+  if (bottom === -Infinity) bottom = 0;
+  const ops = [];
+  for (const { b, dx, dy } of parts) {
+    for (const o of b.ops) {
+      if (o.op === 't') ops.push({ op: 't', s: o.s, x: o.x + dx, y: o.y + dy, it: o.it, size: o.size });
+      else if (o.op === 'l') ops.push({ op: 'l', x1: o.x1 + dx, y1: o.y1 + dy, x2: o.x2 + dx, y2: o.y2 + dy, lw: o.lw });
+      else ops.push({ op: 'pl', pts: o.pts.map(p => [p[0] + dx, p[1] + dy]), lw: o.lw });
+    }
+  }
+  return { w, asc: -top, desc: bottom, ops };
+}
+function bxHcat(boxes, gap){
+  const parts = [];
+  let x = 0;
+  for (const b of boxes) {
+    parts.push({ b, dx: x, dy: 0 });
+    x += b.w + (gap || 0);
+  }
+  return parts.length ? bxCompose(parts) : { w: 0, asc: 0, desc: 0, ops: [] };
+}
+// автоматические интервалы по классам атомов (порт spaced/gap_of);
+// единица интервала — 0.22em, как medmuskip в TeX
+function mathGapOf(prev, cur){
+  if (cur === 'Bin') return 1;
+  if (cur === 'Rel') return prev === 'Rel' ? 0 : 1;
+  if (cur === 'Punct') return 0;
+  if (prev === 'Bin' || prev === 'Rel' || prev === 'Punct') return 1;
+  if (prev === 'Op' && (cur === 'Ord' || cur === 'Op')) return 1;
+  if ((prev === 'Ord' || prev === 'Close') && cur === 'Op') return 1;
+  return 0;
+}
+function mathSpaced(nodes, fs){
+  const out = [];
+  let prev = null, explicit = false, wasAiry = false;
+  for (const n of nodes) {
+    if (n.t === 'space') { out.push({ n, gap: 0 }); explicit = true; continue; }
+    let cls = mathClassOf(n);
+    // унарный знак: в начале ряда, после скобки, знака или отношения
+    if (cls === 'Bin' && (prev === null || prev === 'Open' || prev === 'Punct' || prev === 'Rel' || prev === 'Bin')) cls = 'Ord';
+    const airy = n.t === 'frac' || n.t === 'binom';
+    let gap = 0;
+    if (!explicit && prev) gap = Math.max(mathGapOf(prev, cls), (airy || wasAiry) ? 1 : 0);
+    out.push({ n, gap: gap * fs * 0.22 });
+    prev = cls;
+    explicit = false;
+    wasAiry = airy;
+  }
+  return out;
+}
+function layoutNode(n, fs){
+  switch (n.t) {
+    case 'sym': case 'text': {
+      const it = n.t === 'sym' && mathIsVariable(n.s);
+      return bxText(n.s, it, fs);
+    }
+    case 'space': return { w: n.k * 0.5 * fs, asc: 0, desc: 0, ops: [] };
+    case 'row': {
+      const parts = [];
+      let x = 0;
+      for (const { n: nn, gap } of mathSpaced(n.ns, fs)) {
+        if (gap) x += gap;
+        const b = layoutNode(nn, fs);
+        parts.push({ b, dx: x, dy: 0 });
+        x += b.w;
+      }
+      return parts.length ? bxCompose(parts) : { w: 0, asc: 0, desc: 0, ops: [] };
+    }
+    case 'glue': return bxHcat(n.ns.map(nn => layoutNode(nn, fs)), 0);
+    case 'scripts': return layoutScripts(n, fs);
+    case 'frac': return layoutFrac(n.num, n.den, fs, true);
+    case 'binom': return layoutSurround(layoutFrac(n.num, n.den, fs, false), '(', ')', fs);
+    case 'sqrt': return layoutSqrt(n, fs);
+    case 'delim': return layoutSurround(layoutNode(n.inner, fs), n.left, n.right, fs);
+    case 'table': return layoutTable(n, fs);
+    case 'accent': return layoutAccent(n, fs);
+    case 'line': return layoutLine(n, fs);
+    default: return { w: 0, asc: 0, desc: 0, ops: [] };
+  }
+}
+function layoutScripts(n, fs){
+  const b = layoutNode(n.base, fs);
+  const sup = n.sup ? layoutNode(n.sup, fs * 0.7) : null;
+  const sub = n.sub ? layoutNode(n.sub, fs * 0.7) : null;
+  if (n.limits && (sup || sub)) {
+    // пределы сверху и снизу, по центру базы (∑, lim)
+    const parts = [{ b, dx: 0, dy: 0 }];
+    if (sup) parts.push({ b: sup, dx: (b.w - sup.w) / 2, dy: -(b.asc + 0.14 * fs + sup.desc) });
+    if (sub) parts.push({ b: sub, dx: (b.w - sub.w) / 2, dy: b.desc + 0.14 * fs + sub.asc });
+    return bxCompose(parts);
+  }
+  const parts = [{ b, dx: 0, dy: 0 }];
+  if (sup) parts.push({ b: sup, dx: b.w, dy: -(b.asc * 0.7) });
+  if (sub) parts.push({ b: sub, dx: b.w, dy: Math.max(b.desc, fs * 0.1) + fs * 0.22 });
+  return bxCompose(parts);
+}
+function layoutFrac(num, den, fs, withRule){
+  const nb = layoutNode(num, fs), db = layoutNode(den, fs);
+  const w = Math.max(nb.w, db.w) + 0.4 * fs;
+  const bx = bxCompose([
+    { b: nb, dx: (w - nb.w) / 2, dy: -(0.18 * fs + nb.desc) },
+    { b: db, dx: (w - db.w) / 2, dy: 0.24 * fs + db.asc },
+  ]);
+  if (withRule) bx.ops.push({ op: 'l', x1: 0, y1: 0, x2: w, y2: 0, lw: Math.max(1, fs * 0.06) });
+  return bx;
+}
+function layoutSqrt(n, fs){
+  const rad = layoutNode(n.rad, fs);
+  const idx = n.index ? layoutNode(n.index, fs * 0.7) : null;
+  const lead = 0.45 * fs + (idx ? idx.w + 0.06 * fs : 0);
+  const topY = -rad.asc - 0.12 * fs;
+  const botY = Math.max(rad.desc * 0.6, 0.3 * fs);
+  const bx = bxCompose([{ b: rad, dx: lead, dy: 0 }]);
+  // знак корня: крючок слева внизу, длинная диагональ к верхней черте
+  bx.ops.push({ op: 'pl', lw: Math.max(1, fs * 0.055), pts: [
+    [lead - 0.5 * fs, botY * 0.72],
+    [lead - 0.3 * fs, botY],
+    [lead, topY],
+  ] });
+  bx.ops.push({ op: 'l', x1: lead, y1: topY, x2: lead + rad.w + 0.15 * fs, y2: topY, lw: Math.max(1, fs * 0.055) });
+  if (idx) {
+    const ib = bxCompose([{ b: idx, dx: 0, dy: topY + idx.asc }]);
+    bx.ops = ib.ops.concat(bx.ops);
+  }
+  bx.w = Math.max(bx.w, lead + rad.w + 0.15 * fs);
+  bx.asc = Math.max(bx.asc, -topY);
+  bx.desc = Math.max(bx.desc, botY);
+  return bx;
+}
+// глиф-ограничитель, растянутый до высоты содержимого; | и ‖ — линии
+function delimGlyphBox(d, innerAsc, innerDesc, fs){
+  const ih = innerAsc + innerDesc;
+  if (d === '|' || d === '\u2016') {
+    const lines = [];
+    const n = d === '|' ? 1 : 2;
+    for (let k = 0; k < n; k++) {
+      const x = (0.06 + k * 0.14) * fs;
+      lines.push({ op: 'l', x1: x, y1: -ih / 2, x2: x, y2: ih / 2, lw: Math.max(1, fs * 0.055) });
+    }
+    return { w: (n === 1 ? 0.12 : 0.26) * fs, asc: ih / 2, desc: ih / 2, ops: lines };
+  }
+  const probe = mathMeasure(d, false, 1);
+  const gh = probe.asc + probe.desc || 1;
+  const size = Math.max(fs, ih / gh);
+  const m = mathMeasure(d, false, size);
+  return { w: m.w, asc: m.asc, desc: m.desc, ops: [{ op: 't', s: d, x: 0, y: 0, it: false, size }] };
+}
+function layoutSurround(inner, left, right, fs){
+  if (!left && !right) return inner;
+  // масштабированный глиф центрируется по вертикали содержимого
+  const centerDelta = (inner.asc - inner.desc) / 2;
+  const parts = [];
+  let x = 0;
+  for (const d of left !== null ? [left, null] : [null]) {
+    if (!d) break;
+    const gb = delimGlyphBox(d, inner.asc, inner.desc, fs);
+    parts.push({ b: gb, dx: x, dy: centerDelta - (gb.asc - gb.desc) / 2 });
+    x += gb.w + 0.08 * fs;
+  }
+  parts.push({ b: inner, dx: x, dy: 0 });
+  x += inner.w;
+  if (right) {
+    const gb = delimGlyphBox(right, inner.asc, inner.desc, fs);
+    parts.push({ b: gb, dx: x + 0.08 * fs, dy: centerDelta - (gb.asc - gb.desc) / 2 });
+    x += 0.08 * fs + gb.w;
+  }
+  const bx = bxCompose(parts);
+  bx.w = x;
+  return bx;
+}
+function layoutTable(n, fs){
+  const cellBoxes = n.rows.map(r => r.map(cell => {
+    const row = { t: 'row', ns: cell };
+    return layoutNode(row, fs);
+  }));
+  const nCols = Math.max(1, ...cellBoxes.map(r => r.length));
+  const colW = new Array(nCols).fill(0);
+  for (const r of cellBoxes) r.forEach((b, i) => { colW[i] = Math.max(colW[i], b.w); });
+  let colGap = 0.9 * fs;
+  if (n.env === 'cases') colGap = 0.4 * fs;
+  if (n.env === 'substack') colGap = 0.25 * fs;
+  const totalW = colW.reduce((a, w) => a + w, 0) + colGap * (nCols - 1);
+  const colX = [];
+  let ax = 0;
+  for (let i = 0; i < nCols; i++) { colX.push(ax); ax += colW[i] + colGap; }
+  const rowGap = 0.3 * fs;
+  const rowH = cellBoxes.map(r => Math.max(1, ...r.map(b => b.asc + b.desc)));
+  const totalH = rowH.reduce((a, h) => a + h, 0) + rowGap * Math.max(0, cellBoxes.length - 1);
+  const alignCols = n.env === 'align' || n.env === 'eqnarray' || n.env === 'array';
+  const centerRow = n.env === 'gather';
+  const parts = [];
+  let topOff = 0;
+  for (let k = 0; k < cellBoxes.length; k++) {
+    const rowTopY = -totalH / 2 + topOff;
+    let rowW = 0;
+    for (let i = 0; i < cellBoxes[k].length; i++) rowW += (i ? colGap : 0) + cellBoxes[k][i].w;
+    const rowShift = centerRow ? (totalW - rowW) / 2 : 0;
+    for (let i = 0; i < cellBoxes[k].length; i++) {
+      const b = cellBoxes[k][i];
+      let dx = colX[i];
+      if (alignCols) dx += i % 2 === 0 ? colW[i] - b.w : 0; // чётные — вправо, нечётные — влево
+      else dx += (colW[i] - b.w) / 2;
+      const dy = rowTopY + rowH[k] / 2 + (b.asc - b.desc) / 2;
+      parts.push({ b, dx: dx + rowShift, dy });
+    }
+    topOff += rowH[k] + rowGap;
+  }
+  const bx = bxCompose(parts);
+  bx.w = totalW;
+  return bx;
+}
+const MATH_ACCENT_STANDIN = {
+  '\u0302': '\u02C6', '\u0304': '\u00AF', '\u20D7': '\u2192', '\u20D6': '\u2190',
+  '\u20E1': '\u2194', '\u0303': '\u02DC', '\u0307': '\u02D9', '\u0308': '\u00A8',
+  '\u0301': '\u00B4', '\u0300': '\u0060', '\u0306': '\u02D8', '\u030C': '\u02C7',
+  '\u030A': '\u02DA',
+};
+function layoutAccent(n, fs){
+  const b = layoutNode(n.base, fs);
+  const s = MATH_ACCENT_STANDIN[n.mark] || n.mark;
+  const ab = bxText(s, false, fs);
+  return bxCompose([
+    { b, dx: 0, dy: 0 },
+    { b: ab, dx: (b.w - ab.w) / 2, dy: -(b.asc + 0.1 * fs + ab.desc) },
+  ]);
+}
+function layoutLine(n, fs){
+  const b = layoutNode(n.base, fs);
+  const y = n.over ? -(b.asc + 0.18 * fs) : b.desc + 0.18 * fs;
+  const bx = { w: b.w, asc: Math.max(b.asc, -y), desc: Math.max(b.desc, y), ops: b.ops };
+  bx.ops.push({ op: 'l', x1: 0, y1: y, x2: b.w, y2: y, lw: Math.max(1, fs * 0.06) });
+  return bx;
+}
+// Бокс формулы целиком: одна строка — ряд, несколько — align/gather
+// (порт grid_box: строки с ≥2 клетками выравниваются по &, остальные — gather)
+function mathLayoutBox(src, fs){
+  const key = src + '\u0000' + fs;
+  if (mathLayoutBox.cache && mathLayoutBox.cache.has(key)) return mathLayoutBox.cache.get(key);
+  let bx = null;
+  try {
+    const rows = mathParse(src);
+    if (rows.length === 1 && rows[0].length <= 1) {
+      bx = layoutNode({ t: 'row', ns: rows[0][0] || [] }, fs);
+    } else {
+      const env = rows.some(r => r.length > 1) ? 'align' : 'gather';
+      bx = layoutTable({ env, rows }, fs);
+    }
+  } catch (e) { bx = null; }
+  if (!mathLayoutBox.cache) mathLayoutBox.cache = new Map();
+  if (mathLayoutBox.cache.size > 300) mathLayoutBox.cache.delete(mathLayoutBox.cache.keys().next().value);
+  mathLayoutBox.cache.set(key, bx);
+  return bx;
+}
+// SVG-узел бокса: текст — <text> (через textContent), линии и пути — фигуры;
+// цвет наследуется через currentColor, шрифт — из CSS класса md-math-svg
+function mathSVGNode(bx){
+  const svg = document.createElementNS(MATH_SVG_NS, 'svg');
+  const h = bx.asc + bx.desc;
+  const r2 = v => Math.round(v * 100) / 100;
+  svg.setAttribute('width', r2(bx.w));
+  svg.setAttribute('height', r2(h));
+  svg.setAttribute('viewBox', r2(0) + ' ' + r2(-bx.asc) + ' ' + r2(bx.w) + ' ' + r2(h));
+  svg.setAttribute('class', 'md-math-svg');
+  svg.setAttribute('role', 'img');
+  for (const o of bx.ops) {
+    if (o.op === 't') {
+      const t = document.createElementNS(MATH_SVG_NS, 'text');
+      t.setAttribute('x', r2(o.x));
+      t.setAttribute('y', r2(o.y));
+      t.setAttribute('font-size', r2(o.size));
+      if (o.it) t.setAttribute('font-style', 'italic');
+      t.textContent = o.s;
+      svg.appendChild(t);
+    } else if (o.op === 'l') {
+      const l = document.createElementNS(MATH_SVG_NS, 'line');
+      l.setAttribute('x1', r2(o.x1)); l.setAttribute('y1', r2(o.y1));
+      l.setAttribute('x2', r2(o.x2)); l.setAttribute('y2', r2(o.y2));
+      l.setAttribute('stroke-width', r2(o.lw));
+      svg.appendChild(l);
+    } else {
+      const p = document.createElementNS(MATH_SVG_NS, 'path');
+      p.setAttribute('d', o.pts.map((pt, k) => (k ? 'L' : 'M') + r2(pt[0]) + ' ' + r2(pt[1])).join(''));
+      p.setAttribute('fill', 'none');
+      p.setAttribute('stroke-width', r2(o.lw));
+      svg.appendChild(p);
+    }
+  }
+  return svg;
+}
+// Готовая формула: SVG, выровненный по базовой линии текста; выключная —
+// в центрирующем блоке. null — формулу нарисовать не удалось.
+function mathSVGElement(src, display, fs){
+  const bx = mathLayoutBox(src, fs);
+  if (!bx) return null;
+  const svg = mathSVGNode(bx);
+  svg.style.verticalAlign = (-bx.desc).toFixed(2) + 'px';
+  svg.style.direction = 'ltr';
+  if (!display) return svg;
+  const div = document.createElement('div');
+  div.className = 'md-math-block';
+  div.appendChild(svg);
+  return div;
+}
+// Плейсхолдер формулы в HTML парсера. Битая формула не доходит до превью
+// как картинка — она сразу код (фолбэк md2ansi «исходник, никогда не ошибка»)
+function mathPlaceholder(body, display){
+  if (!mathLayoutBox(body, 16)) return '<code class="language-math">' + escText(body) + '</code>';
+  return '<MD-MATH data-src="' + encAttr(encodeURIComponent(body)) + '"' + (display ? ' data-display="1"' : '') + '></MD-MATH>';
+}
+// Исходник формулы (режим «без рисования»): инлайн-код одним словом
+function mathSourceHTML(body){
+  return '<code class="language-math">' + escText(body) + '</code>';
+}
+
 /* ===== Санитайзер: whitelist-обход DOM ===== */
 const SAFE_TAGS = new Set(['A','IMG','P','BR','HR','H1','H2','H3','H4','H5','H6',
   'STRONG','EM','B','I','DEL','S','CODE','PRE','BLOCKQUOTE','UL','OL','LI',
-  'TABLE','THEAD','TBODY','TR','TH','TD','SPAN']);
+  'TABLE','THEAD','TBODY','TR','TH','TD','SPAN','MD-MATH']);
 const SAFE_ATTRS = {
   A: ['href','title','rel','target'],
   IMG: ['src','alt','title','loading'],
   TH: ['align'], TD: ['align'], OL: ['start'],
   CODE: ['class'], // только language-* от info-строки забора, см. проверку ниже
   SPAN: ['class'], // только токены подсветки кода, см. проверку ниже
+  'MD-MATH': ['data-src','data-display'], // плейсхолдер формулы: источник в data-src
 };
 // Та же проверка схемы, что и в safeHref (белый список схем), чтобы два
 // эшелона фильтрации не расходились
@@ -1326,6 +2715,8 @@ const TOK_CLASS_RE = /^md-tok-(kw|str|com|num)$/;
 // Служебные data-атрибуты, выживающие санитайзер: привязка блока превью
 // к строке исходника (скролл-синк). Значение — число, записанное парсером.
 const KEEP_DATA_ATTRS = new Set(['data-md-line']);
+// data-src формулы — только encodeURIComponent-строка парсера
+const MATH_SRC_RE = /^(?:[A-Za-z0-9\-._~!$'()*+,;=%]|%[0-9A-Fa-f]{2})*$/;
 function sanitizeHTMLSafe(html){
   const tpl = document.createElement('template');
   tpl.innerHTML = String(html);
@@ -1352,6 +2743,11 @@ function sanitizeHTMLSafe(html){
     if (name === 'SPAN') {
       const cls = node.getAttribute('class') || '';
       if (cls && !TOK_CLASS_RE.test(cls)) node.removeAttribute('class');
+    }
+    if (name === 'MD-MATH') {
+      const src = node.getAttribute('data-src') || '';
+      if (!MATH_SRC_RE.test(src)) node.removeAttribute('data-src');
+      if (node.getAttribute('data-display') !== '1') node.removeAttribute('data-display');
     }
     const allowed = SAFE_ATTRS[name] || [];
     Array.from(node.attributes).forEach(a => {
@@ -1415,6 +2811,12 @@ const STYLE = [
 '.md-preview-content .md-tok-str { color:#86efac; }',
 '.md-preview-content .md-tok-com { color:#94a3b8; font-style:italic; }',
 '.md-preview-content .md-tok-num { color:#fcd34d; }',
+/* формулы: SVG-картинки, шрифт математический serif, цвет — от текста */
+'.md-preview-content md-math { display:inline-block; max-width:100%; }',
+'.md-preview-content md-math[data-display="1"] { display:block; text-align:center; margin:.9em 0; }',
+'.md-preview-content md-math > div { display:inline-block; max-width:100%; overflow-x:auto; }',
+'.md-preview-content .md-math-svg text { font-family:Georgia,"Times New Roman",serif; fill:currentColor; stroke:none; }',
+'.md-preview-content .md-math-svg line, .md-preview-content .md-math-svg path { stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; }',
 '.md-preview-content blockquote { border-inline-start:3px solid #cbd5e1; background:var(--md-surface); border-start-start-radius:0; border-end-start-radius:0; border-start-end-radius:8px; border-end-end-radius:8px; padding:8px 16px; color:var(--md-muted); margin:0 0 16px; }',
 '.md-preview-content table { border-collapse:collapse; margin:0 0 16px; }',
 '.md-preview-content th, .md-preview-content td { border:1px solid var(--md-border); padding:6px 13px; }',
@@ -1500,6 +2902,7 @@ class MdEditor {
     this.listeners = {};
     this.saveTimer = null;
     this.statusTimer = null;
+    this.mathRender = opts.mathRender !== false; // формулы: рисунок или исходник
     // скролл-синк: метка программной прокрутки (гард от петли) и кэш якорей
     this._lockedScroll = null;
     this._lockedTop = 0;
@@ -1525,6 +2928,7 @@ class MdEditor {
     this.viewMode = false;
 
     this._restore();
+    this._applyMathBtn();
     this.renderTabs();
     this.syncEditor();
 
@@ -1545,11 +2949,12 @@ class MdEditor {
     this.btnClear = mkBtn('\uD83D\uDDD1 Очистить', 'Очистить вкладку');
     this.btnView = mkBtn('\uD83D\uDC41 Просмотр', 'Режим просмотра');
     this.btnDir = mkBtn('\u21C4 Направление', 'Направление текста: слева направо или справа налево');
+    this.btnMath = mkBtn('\u2211 Формулы', 'Формулы LaTeX: рисовать или показывать исходник');
     this.fileInput = document.createElement('input');
     this.fileInput.type = 'file';
     this.fileInput.accept = '.md,.markdown,.txt,text/markdown,text/plain';
     this.fileInput.hidden = true;
-    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.fileInput);
+    menubar.append(this.btnOpen, this.btnSave, this.btnClear, mk('md-menubar-sep'), this.btnView, this.btnDir, this.btnMath, this.fileInput);
 
     // id для aria-атрибутов (уникальны даже при нескольких редакторах на странице)
     this._uid = 'md' + uid();
@@ -1619,6 +3024,7 @@ class MdEditor {
     this.btnClear.addEventListener('click', () => this.clearTab());
     this.btnView.addEventListener('click', () => this.toggleView());
     this.btnDir.addEventListener('click', () => this.toggleDir());
+    this.btnMath.addEventListener('click', () => this.toggleMath());
     this.fab.addEventListener('click', () => this.toggleView());
     this.fabPreview.addEventListener('click', () => {
       const showPreview = this.root.classList.toggle('md-preview-mobile');
@@ -1736,10 +3142,26 @@ class MdEditor {
   }
   _renderPreview(text){
     this._anchorsCache = null;
-    this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text, { srcLines: true })));
+    this.preview.replaceChildren(sanitizeHTMLSafe(parseMarkdown(text, {
+      srcLines: true,
+      hooks: this.mathRender ? { math: true } : null,
+    })));
+    this._renderMath();
     // Направление блоков предпросмотра не прописывается жёстко: они наследуют
     // направление документа от контейнера и следуют за кнопкой «Направление».
     // Разноязычные куски внутри строки расставляет двунаправленный алгоритм Unicode.
+  }
+  // Пост-проход: плейсхолдеры MD-MATH заменяются на SVG-формулы. Размер
+  // шрифта берётся из превью — формулы масштабируются вместе с текстом.
+  _renderMath(){
+    if (!this.mathRender) return;
+    const fs = parseFloat(getComputedStyle(this.preview).fontSize) || 16;
+    this.preview.querySelectorAll('MD-MATH').forEach(el => {
+      const src = decodeURIComponent(el.getAttribute('data-src') || '');
+      const node = src ? mathSVGElement(src, el.getAttribute('data-display') === '1', fs) : null;
+      if (node) el.replaceWith(node);
+      else el.remove();
+    });
   }
   _renderLinter(issues){
     const p = this.linterPanel;
@@ -1806,6 +3228,14 @@ class MdEditor {
       let trailingNl = false;
       if (lines.length > 1 && lines[lines.length - 1] === '') { lines.pop(); trailingNl = true; }
       lines.push(fenceCloser);
+      if (trailingNl) lines.push('');
+      fixes++;
+    }
+    // незакрытый блок формулы тянется до конца контейнера — закрыватель в конец
+    if (!inFence && lastFenceInfo && lastFenceInfo.unclosedMath && lastFenceInfo.unclosedMath.length) {
+      let trailingNl = false;
+      if (lines.length > 1 && lines[lines.length - 1] === '') { lines.pop(); trailingNl = true; }
+      lines.push('$$');
       if (trailingNl) lines.push('');
       fixes++;
     }
@@ -2064,13 +3494,31 @@ class MdEditor {
     return this;
   }
 
+  /* --- формулы: рисунок или исходник --- */
+  toggleMath(){
+    this.mathRender = !this.mathRender;
+    this.btnMath.setAttribute('aria-pressed', this.mathRender ? 'true' : 'false');
+    this.btnMath.title = this.mathRender
+      ? 'Формулы LaTeX: рисуются (переключить на исходник)'
+      : 'Формулы LaTeX: исходник (переключить на рисунок)';
+    this._persist();
+    this.updatePreview();
+    return this;
+  }
+  _applyMathBtn(){
+    this.btnMath.setAttribute('aria-pressed', this.mathRender ? 'true' : 'false');
+    this.btnMath.title = this.mathRender
+      ? 'Формулы LaTeX: рисуются (переключить на исходник)'
+      : 'Формулы LaTeX: исходник (переключить на рисунок)';
+  }
+
   /* --- персист --- */
   _persist(){
     if (!this.storageEnabled) return;
     try {
       localStorage.setItem(this.storageKey, JSON.stringify({
         tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName, dir:t.dir === 'rtl' ? 'rtl' : 'ltr' })),
-        activeId: this.activeId, viewMode: this.viewMode
+        activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender
       }));
     } catch(e) {
       if (e.name === 'QuotaExceededError' || e.code === 22) {
@@ -2101,6 +3549,8 @@ class MdEditor {
           const aid = typeof d.activeId === 'string' ? d.activeId : null;
           this.activeId = tabs.some(t => t.id === aid) ? aid : tabs[0].id;
           this.viewMode = !!d.viewMode;
+          // старые сохранения без поля — формулы рисуются
+          if (typeof d.mathRender === 'boolean') this.mathRender = d.mathRender;
         }
       }
     } catch (e) { /* битые данные — остаёмся с дефолтом */ }
@@ -2176,7 +3626,7 @@ class MdEditorElement extends HTMLElement {
 if (global.customElements && !customElements.get('md-editor'))
   customElements.define('md-editor', MdEditorElement);
 
-const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, _boot: boot };
+const api = { mount, MdEditor, parseMarkdown, sanitizeHTMLSafe, lineToPreviewTop, previewTopToLine, mathParse, mathLayoutBox, _setMathMeasurer: fn => { mathMeasurer = fn; }, _boot: boot };
 global.MdEditor = Object.assign(MdEditor, api, { mount });
 
 if (document.readyState === 'loading')

@@ -916,6 +916,90 @@ async function main() {
     check('санитайзер: токен-класс жив, чужой снят', spans[0].getAttribute('class') === 'md-tok-kw' && !spans[1].hasAttribute('class') && !spans[1].hasAttribute('onclick'));
   }
 
+
+  /* ===== 28. Формулы LaTeX → SVG ===== */
+  {
+    const w = makeDom();
+    const { el, ed } = mountFresh(w);
+    const md = (s, hooks) => w.MdEditor.parseMarkdown(s, hooks ? { hooks: { math: true } } : undefined);
+    // стаб-метрики: моноширинный «шрифт» с фиксированными подъёмом/спуском
+    w.MdEditor._setMathMeasurer((s, it, size) => ({ w: 10 * Math.max(1, s.length) * (size / 16), asc: size * 0.7, desc: size * 0.25 }));
+
+    /* --- делимитеры: без хуков формула — инлайн-код (исходник) --- */
+    let html = md('Формула $x^2 + y_1$ в строке.');
+    check('формулы: без хуков $…$ — code language-math', html.includes('<code class="language-math">x^2 + y_1</code>'));
+    /* --- цены остаются текстом (правила Pandoc mathWith) --- */
+    check('формулы: цены $5 и $10 — не формулы', md('US$5 and CA$10, $100 and $200').includes('language-math') === false);
+    check('формулы: $5 и $10 без закрывшейся пары — текст', md('The price is $5 and $10 here').includes('language-math') === false);
+    // формула среди цен: единственная закрывшаяся — формула
+    html = md('Цены $5 и $10, а формула $x + y$ здесь', true);
+    check('формулы: закрывшаяся пара среди цен — формула', html.includes('<MD-MATH data-src="' + encodeURIComponent('x + y') + '"></MD-MATH>'));
+    /* --- с хуками: плейсхолдеры --- */
+    check('формулы: инлайн $…$ — плейсхолдер', md('$x + y$', true).includes('<MD-MATH data-src="' + encodeURIComponent('x + y') + '"></MD-MATH>'));
+    html = md('$$ E = mc^2 $$', true);
+    check('формулы: однострочная $$…$$ — выключной плейсхолдер', html.includes('data-src="' + encodeURIComponent('E = mc^2') + '" data-display="1"'));
+    check('формулы: \\[…\\] — выключная', md('\\[x\\]', true).includes('data-src="x" data-display="1"'));
+    check('формулы: \\(…\\) — инлайн', md('\\(x\\)', true).includes('<MD-MATH data-src="x"></MD-MATH>'));
+    check('формулы: \\( x\\) с пробелом — текст', md('\\( x\\)', true).includes('data-src') === false);
+    check('формулы: \\[x\\](y) — скобки вокруг ссылки, не формула', md('\\[x\\](y)', true).includes('data-src') === false);
+    check('формулы: `$x$` — код-спан сильнее формулы', md('`$x$`', true).includes('<MD-MATH') === false);
+    check('формулы: \\$ — экранированный доллар', md('\\$5', true).includes('<MD-MATH') === false);
+    /* --- блочные формулы --- */
+    html = md('Text before.\n$$\nx = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\nText after.', true);
+    check('формулы: многострочный блок $$ рвёт абзац', html.includes('<p>Text before.</p>') && html.includes('<p>Text after.</p>') &&
+      html.includes('data-display="1"') && html.includes(encodeURIComponent('x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}')));
+    check('формулы: $$…$$ одной строкой — блок', md('$$x = 1$$', true).includes('data-display="1"'));
+    check('формулы: $$-строка открывает блок', md('$$\nx = 1\n$$', true).includes('data-display="1"'));
+    check('формулы: $$x = 1 без закрывателя — текст', md('$$x = 1', true).includes('<MD-MATH') === false);
+    check('формулы: fence math — тот же блок', md('```math\nx = 1\n```', true).includes('data-display="1"'));
+    /* --- парсер: AST --- */
+    // mathParse возвращает грид: строки → клетки → атомы
+    const ast = w.MdEditor.mathParse('x_i^2 + \\frac{a}{b}');
+    check('формулы: AST грид: строка, клетка, три атома', Array.isArray(ast) && ast.length === 1 && ast[0].length === 1 && ast[0][0].length === 3);
+    const scripts = ast[0][0][0];
+    check('формулы: x с sup и sub', scripts.t === 'scripts' && scripts.sup && scripts.sub &&
+      scripts.sup.s === '2' && scripts.sub.s === 'i' && scripts.subFirst === true);
+    const frac = ast[0][0][2];
+    check('формулы: \\frac → frac', frac.t === 'frac' && frac.num.ns[0].s === 'a' && frac.den.ns[0].s === 'b');
+    const unknown = w.MdEditor.mathParse('\\textcolor{red}{x}');
+    check('формулы: неизвестная команда — как написана', JSON.stringify(unknown[0][0]).includes('\\textcolor'));
+    const greek = w.MdEditor.mathParse('\\alpha + \\sum_{k=0}^n k');
+    check('формулы: α из таблицы символов', greek[0][0][0].s === 'α');
+    check('формулы: ∑ — оператор с пределами', greek[0][0][2].t === 'scripts' && greek[0][0][2].limits && greek[0][0][2].base.lim);
+    /* --- раскладка: бокс и SVG-операции --- */
+    const bx = w.MdEditor.mathLayoutBox('\\frac{a}{b}', 16);
+    check('формулы: дробь — бокс с чертой', !!bx && bx.ops.some(o => o.op === 'l') && bx.ops.filter(o => o.op === 't').length === 2);
+    const sx = w.MdEditor.mathLayoutBox('\\sqrt{x+1}', 16);
+    check('формулы: корень — путь и верхняя черта', !!sx && sx.ops.filter(o => o.op === 'pl').length === 1 && sx.ops.filter(o => o.op === 'l').length === 1);
+    const lim = w.MdEditor.mathLayoutBox('\\sum_{k=0}^n k', 16);
+    check('формулы: ∑ с пределами — три текста', !!lim && lim.ops.filter(o => o.op === 't').length >= 3);
+    check('формулы: незакрытая команда не роняет разбор', Array.isArray(w.MdEditor.mathParse('\\frac{')));
+    /* --- компонентный превью: SVG в DOM --- */
+    ed.setValue('$x$ и $$\\frac{a}{b}$$');
+    let pv = el.shadowRoot.querySelector('.md-preview-content');
+    let svgs = pv.querySelectorAll('svg.md-math-svg');
+    check('формулы: инлайн-SVG в превью с текстом x', svgs.length === 2 && svgs[0].querySelector('text').textContent === 'x');
+    check('формулы: выключная в центрирующем блоке', !!pv.querySelector('div.md-math-block svg'));
+    /* --- тумблер: исходник вместо рисунка --- */
+    ed.toggleMath();
+    pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('формулы: тумблер выключает рисунок', pv.querySelectorAll('svg.md-math-svg').length === 0 && !!pv.querySelector('code.language-math'));
+    check('формулы: кнопка aria-pressed=false после тумблера', Array.from(el.shadowRoot.querySelectorAll('.md-menubar button')).some(b => b.getAttribute('aria-pressed') === 'false' && b.textContent.includes('Формулы')));
+    ed.toggleMath();
+    pv = el.shadowRoot.querySelector('.md-preview-content');
+    check('формулы: тумблер возвращает рисунок', pv.querySelectorAll('svg.md-math-svg').length === 2);
+    /* --- линтер --- */
+    ed.setValue('$5 и $10 — цены');
+    check('формулы: линтер молчит на ценах', el.shadowRoot.querySelectorAll('.md-lint-item').length === 0);
+    ed.setValue('Формула $x $ с пробелом');
+    check('формулы: непарный $ с причиной', el.shadowRoot.textContent.includes('Непарный $'));
+    ed.setValue('$$\nx = 1');
+    check('формулы: незакрытый блок — ошибка', !!el.shadowRoot.querySelector('.md-lint-item.error') && el.shadowRoot.textContent.includes('Незакрытый блок формулы'));
+    // автофикс дописывает закрыватель
+    el.shadowRoot.querySelector('.md-lint-fixbar button').click();
+    check('формулы: автофикс закрывает блок $$', ed.getValue().endsWith('$$'));
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

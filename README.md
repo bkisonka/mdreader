@@ -126,6 +126,15 @@ ed.destroy();
 - **Linter:** highlights Markdown problems with safe auto-fixes: excess trailing whitespace,
   odd number of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed
   code fence, table rows with mismatched column counts (no autofix for the last one).
+- **LaTeX formulas as SVG:** inline `$…$`, display `$$…$$`, `\(…\)`, `\[…\]` and the
+  `math` fence are drawn as vector SVG right in the preview — fractions with a real rule,
+  roots with a drawn radical, matrices, `\sum`/`\lim` with limits above and below,
+  accents, 300+ symbol commands. Delimiter rules follow Pandoc (`mathWith`): `$5 and $10`
+  stays plain text, the formula in the same paragraph still renders. An unparseable formula
+  falls back to its source, never an error. The "∑ Формулы" menu button switches between
+  rendered formulas and the LaTeX source; the choice is remembered. The linter reports
+  unpaired `$` (with the reason: a space before the closer or a digit after it) and unclosed
+  math blocks; autofix appends the closer.
 - **Syntax highlighting:** code blocks with a recognized language get keywords, strings,
   comments and numbers colored: rust, javascript/typescript, python, shell, go, c/c++, json;
   an unrecognized info string falls back to a generic mode (`//` and `#` comments, quotes,
@@ -200,7 +209,7 @@ the suite from spec.txt.
   indented), quotes with lazy continuation, lists with multi-paragraph items, links (inline
   with titles, multi-line reference definitions, shortcut), autolinks, soft and hard line
   breaks, tab expansion to tab stops. The only deliberate spec deviation: raw HTML is
-  escaped as text (see "Security"); footnotes, task lists and LaTeX are not supported.
+  escaped as text (see "Security"); footnotes and task lists are not supported.
 - `localStorage` is unavailable in some private modes; tab autosave silently disables and the
   editor keeps working.
 - Files larger than 10 MB open with a warning: reading and parsing that much text may occupy

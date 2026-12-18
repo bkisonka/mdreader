@@ -6,3 +6,4 @@ md2ansi/target/
 # внутренние рабочие файлы — не для публичной витрины
 instructions/
 .zclone/
+.zcode/
