@@ -4722,7 +4722,14 @@ const STYLE = [
 '.md-toolbar button { padding:0; cursor:pointer; border:none; background:transparent; border-radius:6px; font-size:14px; width:34px; height:32px; line-height:1; display:flex; align-items:center; justify-content:center; color:var(--md-muted); transition:background .12s ease,color .12s ease; }',
 '.md-toolbar button:hover { background:var(--md-surface); color:var(--md-accent); }',
 /* редактор */
-'.md-editor-container { flex:1; border-right:1px solid var(--md-border); display:flex; flex-direction:column; background:#fff; position:relative; min-width:0; }',
+'.md-editor-container { flex:1; display:flex; flex-direction:column; background:#fff; position:relative; min-width:0; }',
+/* разделитель панелей: тонкая линия в широкой зоне захвата, перетаскивается */
+'.md-splitter { flex:0 0 5px; position:relative; cursor:col-resize; background:transparent; touch-action:none; }',
+'.md-splitter::before { content:""; position:absolute; top:0; bottom:0; left:2px; width:1px; background:var(--md-border); transition:background .12s ease,width .12s ease,left .12s ease; }',
+'.md-splitter:hover::before, .md-splitter.dragging::before { left:1px; width:3px; background:var(--md-accent); }',
+'.md-splitter:focus-visible { outline:none; }',
+'.md-splitter:focus-visible::before { left:1px; width:3px; background:var(--md-accent); }',
+'.md-edit-row.md-splitting { cursor:col-resize; user-select:none; }',
 '.md-editor { width:100%; height:100%; border:none; outline:none; resize:none; padding:20px 24px 28px; font-family:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace; font-size:14px; line-height:1.65; color:var(--md-text); background:#fff; caret-color:var(--md-accent); }',
 '.md-editor::placeholder { color:#94a3b8; }',
 /* обёртка строго над textarea: декорирующий слой не заходит в зону линтера */
@@ -4735,7 +4742,7 @@ const STYLE = [
 '.md-bidi-editor .md-editor { color:transparent; caret-color:var(--md-text); background:transparent; }',
 '.md-bidi-editor .md-editor-mirror { visibility:visible; }',
 /* превью: контент на карточке поверх приглушённой подложки */
-'.md-preview-container { flex:1; overflow-y:auto; background:var(--md-surface); padding:20px 28px 28px; min-width:0; scrollbar-width:thin; }',
+'.md-preview-container { flex:1; overflow-y:auto; background:var(--md-surface); padding:20px 14px 28px; min-width:0; scrollbar-width:thin; }',
 '.md-preview-content { max-width:860px; margin:0 auto; background:#fff; border:1px solid var(--md-border); border-radius:10px; padding:28px 36px 36px; line-height:1.7; color:var(--md-body); }',
 '.md-preview-content h1, .md-preview-content h2 { border-bottom:1px solid var(--md-border); padding-bottom:.3em; color:var(--md-text); }',
 '.md-preview-content h1, .md-preview-content h2, .md-preview-content h3, .md-preview-content h4 { font-weight:700; line-height:1.3; }',
@@ -4790,9 +4797,10 @@ const STYLE = [
 '.md-fab-mobile:hover { background:#1e293b; transform:scale(1.05); }',
 ':host(.md-view-mode) .md-fab-edit { display:block; }',
 ':host(.md-view-mode) .md-editor-container { display:none; }',
+':host(.md-view-mode) .md-splitter { display:none; }',
 ':host(.md-view-mode) .md-toolbar { display:none; }',
 /* узкие экраны: тулбар — горизонтальная строка, редактор/превью переключаются плавающей кнопкой */
-'@media (max-width:760px) { .md-fab-mobile { display:flex; align-items:center; justify-content:center; } .md-menubar button { padding:6px 8px; } .md-edit-row { flex-direction:column; } .md-toolbar { flex-direction:row; width:100%; height:44px; padding:0 8px; align-items:center; border-right:none; border-bottom:1px solid var(--md-border); overflow-x:auto; scrollbar-width:thin; } .md-toolbar button { flex:0 0 auto; } .md-preview-container { display:none; padding:14px; } .md-preview-content { border-radius:8px; padding:20px; } :host(.md-preview-mobile) .md-preview-container { display:block; } :host(.md-preview-mobile) .md-editor-container { display:none; } :host(.md-preview-mobile) .md-toolbar { display:none; } }',
+'@media (max-width:760px) { .md-fab-mobile { display:flex; align-items:center; justify-content:center; } .md-menubar button { padding:6px 8px; } .md-edit-row { flex-direction:column; } .md-splitter { display:none; } .md-toolbar { flex-direction:row; width:100%; height:44px; padding:0 8px; align-items:center; border-right:none; border-bottom:1px solid var(--md-border); overflow-x:auto; scrollbar-width:thin; } .md-toolbar button { flex:0 0 auto; } .md-preview-container { display:none; padding:14px; } .md-preview-content { border-radius:8px; padding:20px; } :host(.md-preview-mobile) .md-preview-container { display:block; } :host(.md-preview-mobile) .md-editor-container { display:none; } :host(.md-preview-mobile) .md-toolbar { display:none; } }',
 ].join('\n');
 
 /* ===== Скролл-синк: чистые функции сопоставления (тестируются без layout) =====
@@ -4872,6 +4880,7 @@ class MdEditor {
     this._anchorsCache = null;
     this._lineHeightCache = 0;
     this._resizeTimer = null;
+    this._splitRatio = null; // пропорция панелей редактор/превью
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObs = new ResizeObserver(() => this._onPaneResize());
       this._resizeObs.observe(root);
@@ -4894,6 +4903,8 @@ class MdEditor {
     this._applyMathBtn();
     this.renderTabs();
     this.syncEditor();
+    // пропорция панелей применяется после первой разметки (до неё ширины нулевые)
+    (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : setTimeout)(() => this._splitApply());
 
     if (fileOpt) (typeof fileOpt === 'string' ? this._loadFile(fileOpt) : this._readFile(fileOpt));
   }
@@ -4965,7 +4976,16 @@ class MdEditor {
     this.preview = mk('md-preview-content');
     this.previewContainer.appendChild(this.preview);
 
-    this.editRow.append(toolbar, this.editorContainer, this.previewContainer);
+    // разделитель редактор/превью: перетаскивается мышью, двигается стрелками,
+    // двойной щелчок сбрасывает пропорцию
+    this.splitter = mk('md-splitter');
+    this.splitter.setAttribute('role', 'separator');
+    this.splitter.setAttribute('aria-orientation', 'vertical');
+    this.splitter.setAttribute('aria-label', 'Ширина редактора и превью');
+    this.splitter.tabIndex = 0;
+    this.splitter.title = 'Перетащите, чтобы изменить ширину панелей; двойной щелчок — сброс';
+
+    this.editRow.append(toolbar, this.editorContainer, this.splitter, this.previewContainer);
 
     this.fab = mk('md-fab-edit', 'button');
     this.fab.type = 'button';
@@ -5009,6 +5029,9 @@ class MdEditor {
     });
     this.editor.addEventListener('scroll', () => { this.syncMirror(); this._syncFromEditor(); });
     this.previewContainer.addEventListener('scroll', () => this._syncFromPreview());
+    this.splitter.addEventListener('pointerdown', e => this._splitDragStart(e));
+    this.splitter.addEventListener('keydown', e => this._splitKey(e));
+    this.splitter.addEventListener('dblclick', () => this._splitReset());
     this.linterPanel.addEventListener('click', e => {
       const item = e.target.closest('.md-lint-item');
       if (!item) return;
@@ -5044,14 +5067,13 @@ class MdEditor {
       const nm = document.createElement('span');
       nm.textContent = this._tabTitle(t);
       el.appendChild(nm);
-      if (this.tabs.length > 1) {
-        const cl = document.createElement('button');
-        cl.className = 'md-tab-close';
-        cl.textContent = '\u00d7';
-        cl.title = 'Закрыть вкладку';
-        cl.addEventListener('click', e => { e.stopPropagation(); this._closeTab(t.id); });
-        el.appendChild(cl);
-      }
+      // крестик у каждой вкладки, включая единственную: она очищается подтверждением
+      const cl = document.createElement('button');
+      cl.className = 'md-tab-close';
+      cl.textContent = '\u00d7';
+      cl.title = 'Закрыть вкладку';
+      cl.addEventListener('click', e => { e.stopPropagation(); this._closeTab(t.id); });
+      el.appendChild(cl);
       const activate = () => this._switchTab(t.id);
       el.addEventListener('click', activate);
       el.addEventListener('keydown', ev => {
@@ -5345,12 +5367,74 @@ class MdEditor {
     this._syncFromEditor();
   }
   _onPaneResize(){
+    this._splitApply(); // пропорция панелей переживает изменение размера окна
     this._anchorsCache = null;
     this._lineMetricsCache = null;
     clearTimeout(this._resizeTimer);
     this._resizeTimer = setTimeout(() => {
       if (this._syncEnabled() && this.editor.scrollTop > 0) this._syncFromEditor();
     }, 100);
+  }
+
+  /* --- разделитель панелей: drag / стрелки / двойной щелчок ---
+     Хранится пропорция ширины редактора (доля от места под обе панели);
+     minWidth обеих панелей — 160px или половина, если места меньше. */
+  _splitAvail(){
+    // в колонке (узкие экраны) разделитель скрыт — ширину панелей не задаём
+    if (getComputedStyle(this.editRow).flexDirection !== 'row') return 0;
+    const row = this.editRow.getBoundingClientRect().width;
+    if (!row) return 0;
+    const other = this.toolbar.getBoundingClientRect().width + this.splitter.getBoundingClientRect().width;
+    return Math.max(0, row - other);
+  }
+  _splitSet(px){
+    const avail = this._splitAvail();
+    if (!avail) return;
+    const min = Math.min(160, avail / 2);
+    const w = Math.round(Math.max(min, Math.min(avail - min, px)));
+    this.editorContainer.style.flex = '0 0 ' + w + 'px';
+    this._splitRatio = w / avail;
+  }
+  _splitApply(){
+    if (this._splitRatio == null) return;
+    const avail = this._splitAvail();
+    if (!avail) return;
+    this._splitSet(this._splitRatio * avail);
+  }
+  _splitDragStart(e){
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    this.splitter.setPointerCapture(e.pointerId);
+    this.splitter.classList.add('dragging');
+    this.editRow.classList.add('md-splitting');
+    const startX = e.clientX, baseW = this.editorContainer.getBoundingClientRect().width;
+    const move = ev => this._splitSet(baseW + ev.clientX - startX);
+    const up = () => {
+      this.splitter.removeEventListener('pointermove', move);
+      this.splitter.removeEventListener('pointerup', up);
+      this.splitter.removeEventListener('pointercancel', up);
+      this.splitter.classList.remove('dragging');
+      this.editRow.classList.remove('md-splitting');
+      this._persist();
+      this._onPaneResize();
+    };
+    this.splitter.addEventListener('pointermove', move);
+    this.splitter.addEventListener('pointerup', up);
+    this.splitter.addEventListener('pointercancel', up);
+  }
+  _splitKey(e){
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const d = (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 48 : 16);
+    this._splitSet(this.editorContainer.getBoundingClientRect().width + d);
+    this._persist();
+    this._onPaneResize();
+  }
+  _splitReset(){
+    this._splitRatio = null;
+    this.editorContainer.style.flex = '';
+    this._persist();
+    this._onPaneResize();
   }
 
   /* --- статус --- */
@@ -5548,7 +5632,8 @@ class MdEditor {
     try {
       localStorage.setItem(this.storageKey, JSON.stringify({
         tabs: this.tabs.map(t => ({ id:t.id, text:t.text, fileName:t.fileName, dir:t.dir === 'rtl' ? 'rtl' : 'ltr' })),
-        activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender, diagramRender: this.diagramRender
+        activeId: this.activeId, viewMode: this.viewMode, mathRender: this.mathRender, diagramRender: this.diagramRender,
+        split: this._splitRatio
       }));
     } catch(e) {
       if (e.name === 'QuotaExceededError' || e.code === 22) {
@@ -5582,6 +5667,8 @@ class MdEditor {
           // старые сохранения без поля — формулы и диаграммы рисуются
           if (typeof d.mathRender === 'boolean') this.mathRender = d.mathRender;
           if (typeof d.diagramRender === 'boolean') this.diagramRender = d.diagramRender;
+          // пропорция панелей: всерьёз принимаем только разумные значения
+          this._splitRatio = (typeof d.split === 'number' && d.split > 0.05 && d.split < 0.95) ? d.split : null;
         }
       }
     } catch (e) { /* битые данные — остаёмся с дефолтом */ }

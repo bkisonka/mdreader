@@ -1180,6 +1180,47 @@ async function main() {
     check('диаграммы: classDef/style не роняют разбор', !!styled);
   }
 
+  /* ===== 30. Разделитель панелей и закрытие единственной вкладки ===== */
+  {
+    const w = makeDom();
+    const { el } = mountFresh(w);
+    const sh = el.shadowRoot;
+    // разделитель стоит строго между редактором и превью, доступен с клавиатуры
+    const sp = sh.querySelector('.md-splitter');
+    check('разделитель: между панелями редактора и превью', !!sp &&
+      sp.previousElementSibling.classList.contains('md-editor-container') &&
+      sp.nextElementSibling.classList.contains('md-preview-container'));
+    check('разделитель: роль separator и вертикальная ориентация', sp.getAttribute('role') === 'separator' &&
+      sp.getAttribute('aria-orientation') === 'vertical' && sp.tabIndex === 0);
+
+    // пропорция панелей переживает пересоздание редактора с тем же ключом хранилища
+    const w2 = makeDom();
+    const a1 = w2.document.createElement('div');
+    w2.document.body.appendChild(a1);
+    const edA = w2.MdEditor.mount(a1, { storageKey: 'split-key' });
+    edA._splitRatio = 0.4;
+    edA._persist();
+    const a2 = w2.document.createElement('div');
+    w2.document.body.appendChild(a2);
+    const edB = w2.MdEditor.mount(a2, { storageKey: 'split-key' });
+    check('разделитель: пропорция восстановлена из хранилища', edB._splitRatio === 0.4);
+
+    // крестик есть у единственной вкладки: закрытие очищает её после подтверждения
+    const w3 = makeDom();
+    const b1 = w3.document.createElement('div');
+    w3.document.body.appendChild(b1);
+    const edC = w3.MdEditor.mount(b1, { storage: false });
+    edC.setValue('# единственная');
+    const cl = b1.shadowRoot.querySelector('.md-tab.active .md-tab-close');
+    check('вкладки: у единственной вкладки есть крестик', !!cl);
+    w3.confirm = () => false;
+    cl.click();
+    check('вкладки: отмена подтверждения сохраняет текст', edC.getValue() === '# единственная');
+    w3.confirm = () => true;
+    cl.click();
+    check('вкладки: закрытие единственной вкладки очищает текст', edC.getValue() === '');
+  }
+
   /* ===== Итог ===== */
   const failed = results.filter(r => !r.pass);
   results.forEach(r => console.log((r.pass ? 'PASS ' : 'FAIL ') + r.name));

@@ -122,6 +122,10 @@ ed.destroy();
 
 - **Menu:** Open (`.md/.markdown/.txt`), Save as… (download), Clear tab, View mode.
 - **Tabs:** several documents at once; state survives page reloads (`localStorage`).
+  Every tab has a close button — closing the last one clears it after a confirmation.
+- **Pane splitter:** the thin line between the source and the preview is draggable
+  (or move it with ←/→, ⇧ for a bigger step); double-click resets the ratio, and the
+  position is remembered.
 - **Formatting toolbar:** H1/H2, bold, italic, quote, list, code block, link, table — selection-aware.
 - **Linter:** highlights Markdown problems with safe auto-fixes: excess trailing whitespace,
   odd number of backticks, missing space after `#`, unsafe links (`javascript:`), unclosed
